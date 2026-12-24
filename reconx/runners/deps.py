@@ -1,18 +1,12 @@
-"""Dependency checker and auto-installer for external tools.
-
-Checks if required tools and wordlists exist on the system.
-Installs missing ones via apt, go install, or direct download.
-"""
+"""Report external dependency availability without installing anything."""
 
 from __future__ import annotations
 
-import logging
 import os
 import shutil
 import subprocess
 from dataclasses import dataclass
-
-logger = logging.getLogger(__name__)
+from typing import NotRequired, TypedDict
 
 SECLISTS_PATHS = [
     "/usr/share/seclists",
@@ -53,65 +47,66 @@ class DepsReport:
     critical_ready: bool  # Only required tools
 
 
-TOOLS: dict[str, dict] = {
+class ToolSpec(TypedDict):
+    check: str
+    alt_check: NotRequired[str]
+    version_flag: NotRequired[str]
+    required: bool
+
+
+TOOLS: dict[str, ToolSpec] = {
     # ── Core (required) ───────────────────────────────────────────────────
     "nmap": {
-        "check": "nmap", "install_apt": "nmap",
+        "check": "nmap",
         "version_flag": "--version", "required": True,
     },
     "httpx": {
         "check": "httpx-toolkit", "alt_check": "httpx",
-        "install_apt": "httpx-toolkit",
         "version_flag": "-version", "required": True,
     },
     "ffuf": {
-        "check": "ffuf", "install_apt": "ffuf",
+        "check": "ffuf",
         "version_flag": "-V", "required": True,
-    },
-    "nuclei": {
-        "check": "nuclei", "install_apt": "nuclei",
-        "version_flag": "-version", "required": True,
     },
     # ── Web Enum ──────────────────────────────────────────────────────────
     "whatweb": {
-        "check": "whatweb", "install_apt": "whatweb",
+        "check": "whatweb",
         "version_flag": "--version", "required": False,
     },
     "nikto": {
-        "check": "nikto", "install_apt": "nikto",
+        "check": "nikto",
         "version_flag": "-Version", "required": False,
     },
     "wafw00f": {
-        "check": "wafw00f", "install_apt": "wafw00f",
+        "check": "wafw00f",
         "version_flag": "--version", "required": False,
     },
     "wpscan": {
-        "check": "wpscan", "install_apt": "wpscan",
+        "check": "wpscan",
         "version_flag": "--version", "required": False,
     },
     # ── DNS / Subdomain ───────────────────────────────────────────────────
     "dnsrecon": {
-        "check": "dnsrecon", "install_apt": "dnsrecon",
+        "check": "dnsrecon",
         "version_flag": "--version", "required": False,
     },
     "subfinder": {
-        "check": "subfinder", "install_apt": "subfinder",
+        "check": "subfinder",
         "version_flag": "-version", "required": False,
     },
     # ── SSL ────────────────────────────────────────────────────────────────
     "sslscan": {
-        "check": "sslscan", "install_apt": "sslscan",
+        "check": "sslscan",
         "version_flag": "--version", "required": False,
     },
     # ── Network Enum ──────────────────────────────────────────────────────
     "enum4linux": {
         "check": "enum4linux", "alt_check": "enum4linux-ng",
-        "install_apt": "enum4linux",
         "version_flag": "-h", "required": False,
     },
     # ── Screenshot ─────────────────────────────────────────────────────────
     "gowitness": {
-        "check": "gowitness", "install_apt": "gowitness",
+        "check": "gowitness",
         "version_flag": "version", "required": False,
     },
 }
@@ -168,7 +163,7 @@ def get_wordlist(name: str = "common") -> str | None:
 
 def check_tool(name: str) -> ToolStatus:
     """Check if a single tool is installed."""
-    info = TOOLS.get(name, {"check": name, "required": False})
+    info: ToolSpec = TOOLS.get(name, {"check": name, "required": False})
 
     path = _which(info["check"])
     if not path and "alt_check" in info:
@@ -199,64 +194,3 @@ def check_all() -> DepsReport:
         tools=tools, seclists_path=seclists,
         all_ready=all_ready, critical_ready=critical_ready,
     )
-
-
-def _run_install(cmd: list[str], desc: str) -> bool:
-    logger.info("Installing %s: %s", desc, " ".join(cmd))
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if result.returncode == 0:
-            logger.info("✓ Installed %s", desc)
-            return True
-        logger.error("✗ Failed: %s", result.stderr[:200])
-        return False
-    except (subprocess.TimeoutExpired, Exception) as e:
-        logger.error("✗ Error installing %s: %s", desc, e)
-        return False
-
-
-def install_tool(name: str) -> bool:
-    """Install a missing tool via apt."""
-    info = TOOLS.get(name)
-    if not info:
-        return False
-    apt_pkg = info.get("install_apt")
-    if apt_pkg:
-        return _run_install(["sudo", "apt-get", "install", "-y", apt_pkg], name)
-    return False
-
-
-def install_seclists() -> bool:
-    if _run_install(["sudo", "apt-get", "install", "-y", "seclists"], "seclists"):
-        return True
-    dest = os.path.expanduser("~/.reconx/wordlists/seclists")
-    if os.path.isdir(dest):
-        return True
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    return _run_install(
-        ["git", "clone", "--depth", "1",
-         "https://github.com/danielmiessler/SecLists.git", dest],
-        "seclists (git)",
-    )
-
-
-def ensure_ready(*, auto_install: bool = True, console=None) -> DepsReport:
-    """Check deps and install missing ones if auto_install=True."""
-    report = check_all()
-    if report.critical_ready:
-        return report
-    if not auto_install:
-        return report
-
-    for name, status in report.tools.items():
-        if not status.installed and status.required:
-            if console:
-                console.print(f"  [yellow]Installing {name}...[/]")
-            install_tool(name)
-
-    if not report.seclists_path:
-        if console:
-            console.print("  [yellow]Installing seclists...[/]")
-        install_seclists()
-
-    return check_all()
