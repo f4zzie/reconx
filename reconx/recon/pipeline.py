@@ -4,21 +4,32 @@ Intelligent tool chaining:
   1. Nmap → extracts domains from redirects/certs
   2. If domain found → vhost/subdomain enum with ffuf
   3. Service-specific tools based on discovered ports
-  4. Dir enum + vuln scan on web ports
+  4. Dir enum + optional web checks
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from reconx.adapters.utils import pick_first, safe_int
+from reconx.core.ffuf_classification import (
+    BaselineProfile,
+    FFUFClassification,
+    ResponseClassifier,
+    build_baseline,
+    build_fingerprint,
+)
 from reconx.recon.target import Target
 from reconx.runners.base import RunResult
 from reconx.runners.deps import check_tool
@@ -54,15 +65,33 @@ class ReconResult:
     waf_name: str | None = None
     is_wordpress: bool = False
     total_duration: float = 0.0
+    # FFUF baselines keyed by output file path, used to classify results with
+    # identical rules whether they are displayed live or imported later.
+    ffuf_baselines: dict[str, BaselineProfile] = field(default_factory=dict)
 
 
 class ReconPipeline:
-    def __init__(self, target: Target, workspace: Path, *, mode: str = "full", console: Any = None):
+    def __init__(
+        self,
+        target: Target,
+        workspace: Path,
+        *,
+        mode: str = "full",
+        console: Any = None,
+        no_ffuf: bool = False,
+        wordlist: str | None = None,
+    ):
         self.target = target
         self.workspace = workspace
         workspace.mkdir(parents=True, exist_ok=True)
         self.mode = mode
         self.c = console or (Console() if HAS_RICH else None)
+        self.no_ffuf = no_ffuf
+        self.wordlist = wordlist
+        # FFUF baselines keyed by output file path -> BaselineProfile. Built from
+        # random nonexistent paths so soft-404 / wildcard classification is
+        # origin- (and virtual-host-) specific.
+        self.ffuf_baselines: dict[str, BaselineProfile] = {}
 
     def run(self) -> ReconResult:
         r = ReconResult(target=self.target, workspace=self.workspace)
@@ -81,20 +110,20 @@ class ReconPipeline:
             return r
 
         # Subdomain/vhost enum if we found a domain
-        if r.discovered_domains and self.mode != "quick":
+        if r.discovered_domains and self.mode != "quick" and not self.no_ffuf:
             self._phase_vhost_enum(r)
 
         # Service enum on web ports
         if r.web_ports:
             self._phase_service_enum(r)
-            self._phase_dir_enum(r)
+            if not self.no_ffuf:
+                self._phase_dir_enum(r)
 
         # SMB enum
         if r.smb_ports and self._has("enum4linux"):
             self._phase_smb_enum(r)
 
-        # Vuln scan
-        self._phase_vuln(r)
+        self._phase_optional_web_checks(r)
 
         r.total_duration = time.monotonic() - start
         return r
@@ -173,12 +202,19 @@ class ReconPipeline:
             safe = re.sub(r"[^a-zA-Z0-9._\-]", "_", domain)
             out = self.workspace / f"ffuf_vhost_{safe}.json"
 
+            # Build an origin/virtual-host-specific baseline so soft-404 and
+            # wildcard responses can be distinguished from genuine discoveries.
+            baseline_url = f"http://{self.target.value}"
+            baseline = self._build_ffuf_baseline(baseline_url)
+            self.ffuf_baselines[str(out)] = baseline
+
             run = self._run_live(cmd, out, "ffuf", 300,
                 line_filter=self._ffuf_result_filter)
 
             if run.output_path:
                 r.output_files.append(run.output_path)
-                subs = self._parse_ffuf_results(run.output_path)
+                classified = self._classify_ffuf_results(run.output_path, baseline)
+                subs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
                 for sub in subs:
                     full = f"{sub}.{domain}"
                     if full not in r.subdomains:
@@ -186,7 +222,7 @@ class ReconPipeline:
 
             # Show found subdomains clearly
             if r.subdomains and self.c and HAS_RICH:
-                self.c.print(f"\n  [bold green]Found subdomains:[/]")
+                self.c.print("\n  [bold green]Found subdomains:[/]")
                 for s in r.subdomains:
                     self.c.print(f"    [bold cyan]• {s}[/]")
             self._done(run, f"{len(r.subdomains)} subdomain(s)")
@@ -206,7 +242,7 @@ class ReconPipeline:
                 if not l:
                     return None
                 if "no waf" in l.lower() or "no firewall" in l.lower():
-                    return f"    [bold green]✓ No WAF detected[/]"
+                    return "    [bold green]✓ No WAF detected[/]"
                 if "is behind" in l.lower():
                     return f"    [bold red]⚠ {l}[/]"
                 if l.startswith("[*]"):
@@ -231,7 +267,7 @@ class ReconPipeline:
                 r.technologies = self._parse_whatweb(run.output_path)
                 r.is_wordpress = any("wordpress" in t.lower() for t in r.technologies)
             if r.technologies and self.c and HAS_RICH:
-                self.c.print(f"\n  [bold green]Technologies detected:[/]")
+                self.c.print("\n  [bold green]Technologies detected:[/]")
                 for t in r.technologies:
                     color = "bold red" if "wordpress" in t.lower() else "cyan"
                     self.c.print(f"    [{color}]• {t}[/]")
@@ -333,70 +369,31 @@ class ReconPipeline:
             self._header("FFUF", f"Directory Enum → {base}")
             run = runner.run_live(self.target.value, timeout=300, console=self.c,
                 line_filter=self._ffuf_result_filter,
-                url=f"{base}/FUZZ", port=port)
+                url=f"{base}/FUZZ", port=port, wordlist=self.wordlist)
             if run.output_path:
                 r.output_files.append(run.output_path)
-                # Show found directories clearly
-                dirs = self._parse_ffuf_results(run.output_path)
+                # Classify against a per-origin baseline so soft-404s and
+                # wildcards are not presented as discovered directories.
+                out_path = str(run.output_path)
+                baseline = self.ffuf_baselines.get(out_path)
+                if baseline is None:
+                    baseline = self._build_ffuf_baseline(base)
+                    self.ffuf_baselines[out_path] = baseline
+                classified = self._classify_ffuf_results(run.output_path, baseline)
+                dirs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
                 if dirs and self.c and HAS_RICH:
-                    self.c.print(f"\n  [bold green]Found directories:[/]")
+                    self.c.print("\n  [bold green]Found directories:[/]")
                     for d in dirs:
                         self.c.print(f"    [bold cyan]• {base}/{d}[/]")
             self._done(run, f"Port {port}")
 
-    # ── Phase: Vuln Assessment ────────────────────────────────────────────
-
-    def _phase_vuln(self, r: ReconResult):
-        self._header("NUCLEI", "Vulnerability Scanning")
-        from reconx.runners.nuclei_runner import NucleiRunner
-        runner = NucleiRunner(self.workspace)
-
-        # Build comprehensive target list: web URLs + raw target + subdomain URLs
-        targets = list(r.web_urls) + [self.target.value]
-        for sub in r.subdomains:
-            for port in r.web_ports:
-                scheme = "https" if port in SSL_PORTS else "http"
-                url = f"{scheme}://{sub}" if port in (80, 443) else f"{scheme}://{sub}:{port}"
-                if url not in targets:
-                    targets.append(url)
-
-        cmd = runner.build_command_with_urls(targets, self.target.value) if len(targets) > 1 else runner.build_command(self.target.value)
-        out = runner.output_file(self.target.value)
-
-        def nuc_filt(l):
-            l = l.strip()
-            if not l:
-                return None
-            if "[critical]" in l.lower():
-                return f"    [bold red]🔴 {l}[/]"
-            if "[high]" in l.lower():
-                return f"    [bold red]🟠 {l}[/]"
-            if "[medium]" in l.lower():
-                return f"    [bold yellow]🟡 {l}[/]"
-            if "[low]" in l.lower():
-                return f"    [cyan]🔵 {l}[/]"
-            if "[info]" in l.lower():
-                return f"    [dim]ℹ  {l}[/]"
-            return None
-
-        run = self._run_live(cmd, out, "nuclei", 600, line_filter=nuc_filt)
-        if run.output_path:
-            r.output_files.append(run.output_path)
-            findings = self._parse_nuclei_findings(run.output_path)
-            if findings and self.c and HAS_RICH:
-                self.c.print(f"\n  [bold green]Nuclei findings:[/]")
-                for f in findings:
-                    sev = f.get('severity', 'info')
-                    color = {'critical':'bold red','high':'red','medium':'yellow','low':'cyan'}.get(sev, 'dim')
-                    self.c.print(f"    [{color}]• [{sev.upper()}] {f.get('name','')} → {f.get('host','')}[/]")
-        self._done(run, f"{run.stdout_lines} finding(s)")
-
+    def _phase_optional_web_checks(self, r: ReconResult) -> None:
         # Nikto
         if r.web_ports and self._has("nikto"):
             port = r.web_ports[0]
             self._header("NIKTO", f"Web Vuln Scan (port {port})")
             from reconx.runners.nikto_runner import NiktoRunner
-            runner = NiktoRunner(self.workspace)
+            nikto = NiktoRunner(self.workspace)
 
             def nikto_filt(l):
                 l = l.strip()
@@ -408,13 +405,13 @@ class ReconPipeline:
                     return f"    [yellow]{l}[/]"
                 return None
 
-            run = runner.run_live(self.target.value, timeout=120, console=self.c,
-                                  line_filter=nikto_filt, port=port)
+            run = nikto.run_live(self.target.value, timeout=120, console=self.c,
+                                 line_filter=nikto_filt, port=port)
             if run.output_path:
                 r.output_files.append(run.output_path)
                 items = self._parse_nikto_findings(run.output_path)
                 if items and self.c and HAS_RICH:
-                    self.c.print(f"\n  [bold green]Nikto findings:[/]")
+                    self.c.print("\n  [bold green]Nikto findings:[/]")
                     for item in items:
                         self.c.print(f"    [yellow]• {item}[/]")
             self._done(run, f"Port {port}")
@@ -424,8 +421,8 @@ class ReconPipeline:
             url = r.web_urls[0] if r.web_urls else f"http://{self.target.value}"
             self._header("WPSCAN", "WordPress Scan")
             from reconx.runners.wpscan_runner import WpscanRunner
-            runner = WpscanRunner(self.workspace)
-            run = runner.run_live(self.target.value, timeout=300, console=self.c,
+            wpscan = WpscanRunner(self.workspace)
+            run = wpscan.run_live(self.target.value, timeout=300, console=self.c,
                 line_filter=lambda l: f"    [bold red]{l}[/]" if "VULNERABLE" in l
                     else f"    [yellow]{l}[/]" if l.startswith("[+]") or l.startswith("[!]")
                     else None,
@@ -589,31 +586,6 @@ class ReconPipeline:
             pass
         return sorted(techs)
 
-    def _parse_nuclei_findings(self, path: Path) -> list[dict]:
-        """Parse nuclei JSONL output into structured findings."""
-        findings = []
-        try:
-            for line in path.read_text().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                    findings.append({
-                        "name": data.get("info", {}).get("name", data.get("template-id", "unknown")),
-                        "severity": data.get("info", {}).get("severity", "info"),
-                        "host": data.get("host", data.get("matched-at", "")),
-                        "matched_at": data.get("matched-at", ""),
-                        "template_id": data.get("template-id", ""),
-                        "type": data.get("type", ""),
-                        "description": data.get("info", {}).get("description", ""),
-                    })
-                except (json.JSONDecodeError, KeyError):
-                    continue
-        except Exception:
-            pass
-        return findings
-
     def _parse_nikto_findings(self, path: Path) -> list[str]:
         """Parse nikto text output into a list of finding summaries."""
         findings = []
@@ -638,6 +610,116 @@ class ReconPipeline:
         except Exception:
             pass
         return findings
+
+    # ── FFUF baseline + classification ──────────────────────────────
+
+    def _build_ffuf_baseline(self, base_url: str) -> BaselineProfile:
+        """Probe several random nonexistent paths to build an error baseline.
+
+        The baseline is origin-specific: multiple random paths are used so a
+        single anomalous error response cannot poison calibration. Failures to
+        connect are tolerated and simply reduce the sample count.
+        """
+
+        import random
+        import string
+
+        fingerprints = []
+        session_seed = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+        for index in range(6):
+            path = f"/reconx-null-{session_seed}-{index}-{random.randint(1000,9999)}"
+            url = base_url.rstrip("/") + path
+            try:
+                req = urllib.request.Request(url, method="GET", headers={"User-Agent": "reconx-baseline/1.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    body = resp.read(4096)
+                    status = resp.status
+                    headers = {k.lower(): v for k, v in resp.headers.items()}
+            except urllib.error.HTTPError as exc:
+                try:
+                    body = exc.read(4096)
+                except Exception:
+                    body = b""
+                status = exc.code
+                headers = {k.lower(): v for k, v in exc.headers.items()}
+            except (OSError, urllib.error.URLError, ValueError):
+                continue
+
+            fp = build_fingerprint(
+                status_code=status,
+                url=url,
+                body=body,
+                headers=headers,
+            )
+            fingerprints.append(fp)
+
+        return build_baseline(fingerprints)
+
+    def _classify_ffuf_results(
+        self, path: Path, baseline: BaselineProfile | None
+    ) -> list[FFUFClassification]:
+        """Classify every record in an ffuf JSON output file.
+
+        Returns one :class:`FFUFClassification` per record. Runtime and imported
+        results are classified by the same rules (the adapter applies the
+        identical :class:`ResponseClassifier` logic).
+        """
+
+        classified: list[FFUFClassification] = []
+        try:
+            data = json.loads(path.read_text())
+            records = data.get("results", []) if isinstance(data, dict) else data
+        except Exception:
+            return classified
+
+        classifier = ResponseClassifier(baseline=baseline)
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            status = safe_int(pick_first(record, ["status", "status_code"])) or 0
+            url = pick_first(record, ["url"]) or ""
+            fuzz_value = ""
+            ffuf_input = record.get("input")
+            if isinstance(ffuf_input, dict):
+                fuzz_value = str(ffuf_input.get("FUZZ", "") or "")
+
+            redirect_location = pick_first(record, ["redirectlocation", "redirect_location"])
+            content_type = pick_first(record, ["content-type", "content_type"])
+            length = safe_int(pick_first(record, ["length"]))
+            words = safe_int(pick_first(record, ["words"]))
+            lines = safe_int(pick_first(record, ["lines"]))
+
+            fingerprint = build_fingerprint(
+                status_code=status,
+                url=url,
+                final_url=url,
+                redirect_location=redirect_location,
+                length=length,
+                words=words,
+                lines=lines,
+                headers={"Content-Type": content_type} if content_type else {},
+            )
+            # Extract body_sha256 when the record includes one (enriched input;
+            # ordinary ffuf JSON does not carry a body field).
+            raw_body = record.get("body")
+            if isinstance(raw_body, str) and raw_body:
+                fingerprint.body_sha256 = hashlib.sha256(
+                    raw_body.encode("utf-8")
+                ).hexdigest()
+            elif isinstance(raw_body, bytes):
+                fingerprint.body_sha256 = hashlib.sha256(raw_body).hexdigest()
+            result = classifier.classify(fingerprint)
+            classified.append(FFUFClassification(
+                fuzz_value=fuzz_value,
+                url=url,
+                status_code=status,
+                classification=result.classification,
+                confidence=result.confidence,
+                reasons=result.reasons,
+                fingerprint=fingerprint,
+            ))
+        return classified
+
 
     # ── Output ────────────────────────────────────────────────────────────
 

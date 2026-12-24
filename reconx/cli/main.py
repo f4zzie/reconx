@@ -12,7 +12,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from reconx.cli.commands import print_summary, run_ingest_command
 from reconx.config.settings import load_settings
@@ -65,12 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--quick", action="store_const", const="quick", dest="mode",
                        help="Quick mode: nmap port scan only")
     scan.add_argument("--web", action="store_const", const="web", dest="mode",
-                       help="Web mode: ports + HTTP + dirs + vulns")
+                       help="Web mode: ports + HTTP + dirs + optional checks")
     scan.add_argument("--output-dir", default=None, help="Custom output directory")
-    scan.add_argument("--no-install", action="store_true",
-                       help="Don't auto-install missing tools")
     scan.add_argument("--no-ffuf", action="store_true", help="Skip directory enumeration")
-    scan.add_argument("--no-nuclei", action="store_true", help="Skip vulnerability scanning")
     scan.add_argument("--wordlist", default=None, help="Custom wordlist for ffuf")
 
     # ── Passive ingest mode (legacy) ──────────────────────────────────────
@@ -92,7 +89,7 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
     """Execute active recon pipeline."""
     from reconx.recon.target import parse_target
     from reconx.recon.pipeline import ReconPipeline
-    from reconx.runners.deps import ensure_ready, check_all
+    from reconx.runners.deps import check_all
 
     console = Console() if HAS_RICH else None
 
@@ -109,7 +106,7 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
     if console:
         console.print("\n  [bold cyan]Checking dependencies...[/]")
 
-    report = ensure_ready(auto_install=not args.no_install, console=console)
+    report = check_all()
 
     if console and HAS_RICH:
         dep_table = Table(show_header=False, box=None, padding=(0, 1))
@@ -147,6 +144,8 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         workspace=workspace,
         mode=args.mode,
         console=console,
+        no_ffuf=args.no_ffuf,
+        wordlist=args.wordlist,
     )
     recon_result = pipeline.run()
 
@@ -161,6 +160,13 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         )
         settings.ui.enabled = False
 
+        extra_context_metadata: dict[str, Any] = {}
+        if recon_result.ffuf_baselines:
+            extra_context_metadata["ffuf_baselines"] = {
+                path: baseline.to_dict()
+                for path, baseline in recon_result.ffuf_baselines.items()
+            }
+
         orchestrator = Orchestrator(settings=settings)
         try:
             summary = orchestrator.ingest_sync(
@@ -171,6 +177,7 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
                 debug=args.debug,
                 show_raw_findings=True,
                 enable_console=False,
+                extra_context_metadata=extra_context_metadata or None,
             )
 
             # Show key findings on screen

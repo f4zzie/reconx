@@ -12,7 +12,6 @@ from reconx.adapters.base import AdapterContext, AdapterInput, BaseAdapter
 from reconx.adapters.ffuf_adapter import FfufAdapter
 from reconx.adapters.http_adapter import HttpAdapter
 from reconx.adapters.nmap_adapter import NmapAdapter
-from reconx.adapters.nuclei_adapter import NucleiAdapter
 from reconx.enrichment.cve_enrichment import CVEEnrichmentPipeline
 from reconx.config.settings import Settings
 from reconx.core.assets import BaseAsset, Endpoint, Finding, Host, Service
@@ -93,7 +92,7 @@ class Orchestrator:
         self.correlation_engine = correlation_engine
 
         default_adapters: list[BaseAdapter] = [
-            NmapAdapter(), HttpAdapter(), NucleiAdapter(), FfufAdapter(),
+            NmapAdapter(), HttpAdapter(), FfufAdapter(),
         ]
         self.adapters = {adapter.name: adapter for adapter in (adapters or default_adapters)}
 
@@ -128,6 +127,7 @@ class Orchestrator:
         debug: bool = False,
         show_raw_findings: bool = False,
         enable_console: bool = True,
+        extra_context_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Execute one complete ingestion run."""
 
@@ -144,12 +144,15 @@ class Orchestrator:
             },
         )
         self._active_run_id = run.run_id
+        context_metadata: dict[str, Any] = {"profile": profile.name}
+        if extra_context_metadata:
+            context_metadata.update(extra_context_metadata)
         self._active_context = AdapterContext(
             event_bus=self.event_bus,
             run_id=run.run_id,
             profile=profile.name,
             debug=debug,
-            metadata={"profile": profile.name},
+            metadata=context_metadata,
         )
         self._asset_trigger_seen = set()
         self._derived_signature_seen = set()
@@ -236,6 +239,7 @@ class Orchestrator:
         debug: bool = False,
         show_raw_findings: bool = False,
         enable_console: bool = True,
+        extra_context_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Synchronous wrapper around :meth:`ingest` for CLI invocation."""
 
@@ -248,6 +252,7 @@ class Orchestrator:
                 debug=debug,
                 show_raw_findings=show_raw_findings,
                 enable_console=enable_console,
+                extra_context_metadata=extra_context_metadata,
             )
         )
 
