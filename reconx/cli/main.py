@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="reconx",
-        description="ReconX — Active Recon & Attack Surface Management",
+        description="ReconX — Modular reconnaissance and enumeration companion for authorized CTF, Hack The Box, TryHackMe and lab environments",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
