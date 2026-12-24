@@ -70,7 +70,6 @@ class AdapterSettings:
 
     nmap_enabled: bool = True
     http_enabled: bool = True
-    nuclei_enabled: bool = True
     strict_parsing: bool = False
 
 

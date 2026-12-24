@@ -24,15 +24,15 @@ DEFAULT_PROFILES: dict[str, Profile] = {
     "default": Profile(
         name="default",
         description="Balanced profile for mixed infrastructure and web inputs",
-        enabled_adapters={"nmap", "http", "nuclei", "ffuf"},
+        enabled_adapters={"nmap", "http", "ffuf"},
         enable_endpoint_pattern_correlation=True,
         enable_cve_enrichment=True,
         finding_tiers_visible=("validated", "probable"),
     ),
     "web": Profile(
         name="web",
-        description="Web-focused profile emphasizing endpoint and scanner findings",
-        enabled_adapters={"http", "nuclei"},
+        description="Web-focused profile for HTTP inputs",
+        enabled_adapters={"http"},
         enable_endpoint_pattern_correlation=True,
         enable_cve_enrichment=True,
         finding_tiers_visible=("validated", "probable", "raw"),
@@ -40,7 +40,7 @@ DEFAULT_PROFILES: dict[str, Profile] = {
     "deep": Profile(
         name="deep",
         description="Comprehensive profile with all adapters and broader visibility",
-        enabled_adapters={"nmap", "http", "nuclei", "ffuf"},
+        enabled_adapters={"nmap", "http", "ffuf"},
         enable_endpoint_pattern_correlation=True,
         enable_cve_enrichment=True,
         finding_tiers_visible=("validated", "probable", "raw"),

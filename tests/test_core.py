@@ -141,7 +141,7 @@ class TestEvidence:
     def test_evidence_bag_source_count(self):
         bag = EvidenceBag([
             Evidence(source="nmap", raw={"a": 1}),
-            Evidence(source="nuclei", raw={"b": 2}),
+            Evidence(source="http", raw={"b": 2}),
         ])
         assert bag.source_count() == 2
 

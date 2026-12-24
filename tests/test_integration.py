@@ -10,18 +10,18 @@ import pytest
 
 from reconx.config.settings import Settings
 from reconx.core.orchestrator import Orchestrator
+from reconx.pipeline.profiles import DEFAULT_PROFILES
 
 SAMPLES = Path(__file__).parent.parent / "samples"
 
 
 class TestEndToEnd:
-    def test_full_ingest_pipeline(self, tmp_path):
+    def test_full_ingest_pipeline(self, tmp_path: Path) -> None:
         """Run the complete ingestion pipeline against sample data."""
         nmap_path = SAMPLES / "nmap_scan.xml"
         http_path = SAMPLES / "httpx_output.jsonl"
-        nuclei_path = SAMPLES / "nuclei_output.jsonl"
 
-        for p in [nmap_path, http_path, nuclei_path]:
+        for p in [nmap_path, http_path]:
             if not p.exists():
                 pytest.skip(f"Sample file not found: {p}")
 
@@ -36,8 +36,12 @@ class TestEndToEnd:
 
         orchestrator = Orchestrator(settings=settings)
         try:
+            assert set(orchestrator.adapters) == {"nmap", "http", "ffuf"}
+            for profile in DEFAULT_PROFILES.values():
+                assert profile.enabled_adapters <= orchestrator.adapters.keys()
+
             summary = asyncio.run(orchestrator.ingest(
-                inputs=[str(nmap_path), str(http_path), str(nuclei_path)],
+                inputs=[str(nmap_path), str(http_path)],
                 profile_name="default",
                 output_format="json",
                 output_path=str(output_path),
@@ -48,7 +52,7 @@ class TestEndToEnd:
             # Verify summary structure
             assert summary.run_id
             assert summary.profile == "default"
-            assert summary.planned_inputs >= 3
+            assert summary.planned_inputs == 2
             assert summary.asset_counts.get("host", 0) > 0
             assert summary.asset_counts.get("finding", 0) > 0
             assert summary.relation_count > 0
