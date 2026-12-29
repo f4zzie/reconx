@@ -90,7 +90,7 @@ def _has_exited(proc: subprocess.Popen[bytes]) -> bool:
 
 
 @contextmanager
-def _signals_as_exceptions() -> Iterator[None]:
+def signals_as_exceptions() -> Iterator[None]:
     """Let SIGTERM and SIGHUP unwind the stack so that the tool is stopped."""
 
     if threading.current_thread() is not threading.main_thread():
@@ -127,7 +127,7 @@ def execute(
     when the command cannot be started.
     """
 
-    with _signals_as_exceptions():
+    with signals_as_exceptions():
         start = time.monotonic()
         try:
             proc = subprocess.Popen(

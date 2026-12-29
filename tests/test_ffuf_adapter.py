@@ -269,3 +269,16 @@ class TestFfufAdapterRawOutputPreserved:
         # The raw ffuf record is preserved on endpoint evidence metadata
         # (we check via emitted count >= 3 which means endpoint was created)
         assert True  # if we got here without exception, raw data was processed
+
+
+def test_pattern_finding_is_not_more_certain_than_an_unverified_endpoint() -> None:
+    from reconx.core.assets import Endpoint
+    from reconx.core.correlation import CorrelationEngine
+
+    unsure = Endpoint(host_id="h", url="http://h/admin", confidence=0.5, metadata={"ffuf_confidence": 0.5})
+    findings = CorrelationEngine().analyze_endpoint(unsure)
+    assert findings and all(f.confidence == 0.5 and f.tier == "raw" for f in findings)
+    assert all(e.confidence == 0.5 for f in findings for e in f.evidence.items)
+    # Endpoints reported by other tools are scored as before.
+    known = Endpoint(host_id="h", url="http://h/admin", confidence=0.66)
+    assert {f.confidence for f in CorrelationEngine().analyze_endpoint(known)} == {0.72}

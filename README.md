@@ -167,33 +167,40 @@ hard 404s being reported as discovered directories.
 
 | Classification | Meaning | Endpoint Created? |
 |---|---|---|
-| `valid_discovery` | HTTP 2xx, does not match error baseline | Yes |
-| `probable_discovery` | HTTP 3xx redirect, not resembling baseline | Yes |
-| `auth_restricted` | HTTP 401/403 — requires authentication | Yes (preserved) |
-| `inconclusive` | Insufficient evidence for soft-404 analysis | Yes (preserved) |
+| `valid_discovery` | HTTP 2xx, differs from nonexistent paths | Yes |
+| `probable_discovery` | HTTP 3xx to another target, or a 2xx with a weak baseline | Yes |
+| `auth_restricted` | HTTP 401/403 that differs from nonexistent paths | Yes (preserved) |
+| `inconclusive` | Resembles nonexistent paths, or nothing to compare with | Yes (preserved) |
 | `hard_404` | HTTP 404 Not Found | No |
-| `probable_soft_404` | HTTP 2xx matching error baseline (body/title/shape) | No |
-| `probable_wildcard` | Same content for all paths (zero-variance baseline) | No |
+| `probable_soft_404` | HTTP 2xx error page | No |
+| `probable_wildcard` | The response any path gets (2xx, 3xx, 401 or 403) | No |
+
+The terminal, `analysis.json` and the database show the same confidence for a
+result. The reasons for every decision, including rejections, are saved next to
+the ffuf output as `ffuf_*.evidence`.
 
 ### Calibration
 
 Before enumeration, ReconX probes six random nonexistent paths on the target
-origin to build an error baseline. This baseline is origin-specific and is used
-to distinguish genuine discoveries from error pages. Calibration requires making
-requests to the selected target; if the target is unreachable, classification
-falls back to status-code heuristics.
+origin without following redirects. Results are compared only with nonexistent
+paths that returned the same status: by redirect target, or by title, markup,
+text and size together. A shared title alone never rejects a result. If the
+probes fail, confidence is limited to 0.55 and the terminal shows a warning.
+
+FFUF saves response bodies to a private directory in the workspace while it
+runs. ReconX derives hashes, titles and comparison numbers from them and deletes
+them during the scan (limits: about 1 MB per file, 64 MB in total).
 
 ### Limitations
 
-- **Response body capture is not yet integrated.** Ordinary FFUF JSON output
-  does not include a response body, so soft-404 detection relies on title,
-  length, and shape matching. Dynamic soft-404 responses whose body and title
-  both vary per request may remain inconclusive.
-- **Some dynamic soft-404 responses may remain inconclusive.** When evidence is
-  insufficient, observations are preserved rather than treated as confirmed
-  discoveries.
-- **Calibration requires requests to the selected target.** Unreachable targets
-  produce an empty baseline, reducing classification accuracy.
+- **Some error pages remain inconclusive**, for example when every page of a
+  site has the same title and unrelated text. They are listed as unverified.
+- **FFUF's own calibration (`-ac`) can hide real endpoints** whose size matches
+  an error page. ReconX never sees those.
+- **Killing ReconX with SIGKILL** leaves the temporary `.ffuf-bodies-*`
+  directory in the workspace. Any other end of a scan removes it.
+- **Imported FFUF files** have no baseline or bodies, so 2xx and 3xx results are
+  inconclusive.
 
 ## Output Formats
 
@@ -217,8 +224,9 @@ investigation and correlation.
 PYTHONPATH=. python3 -m pytest tests/ -xvs
 ```
 
-117 tests cover classification logic, runner command construction, adapter
-ingestion, pipeline integration, and end-to-end ingestion.
+The tests cover classification logic, runner command construction, adapter
+ingestion, pipeline integration, and end-to-end ingestion. Tests that need the
+real ffuf run against localhost only and are skipped when it is not installed.
 
 ## License
 

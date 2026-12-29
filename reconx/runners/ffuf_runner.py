@@ -21,6 +21,10 @@ from typing import Any
 from reconx.runners.base import BaseRunner
 from reconx.runners.deps import get_wordlist
 
+# Sent by ffuf and by the baseline probes, so that a server or WAF that treats
+# clients differently answers both the same way.
+USER_AGENT = "Mozilla/5.0 (compatible; ReconX)"
+
 
 class FfufRunner(BaseRunner):
     name = "ffuf"
@@ -110,11 +114,14 @@ class FfufRunner(BaseRunner):
             "-timeout", str(timeout),
             "-r=false",  # a user ffufrc must not send us to another host
         ]
+        cmd += ["-H", f"User-Agent: {USER_AGENT}"]
         # The URL holds the pinned address; the logical name travels here.
         if kwargs.get("host_header"):
             cmd += ["-H", f"Host: {kwargs['host_header']}"]
         if kwargs.get("sni"):
             cmd += ["-sni", kwargs["sni"]]
+        if kwargs.get("body_dir"):
+            cmd += ["-od", str(kwargs["body_dir"])]
 
         # Auto-calibration reduces static soft-404 / wildcard false positives,
         # but it cannot catch dynamic soft 404s (unique body per request). We
@@ -149,6 +156,7 @@ class FfufRunner(BaseRunner):
             self.binary,
             "-u", url,
             "-H", f"Host: FUZZ.{domain}{port_suffix}",
+            "-H", f"User-Agent: {USER_AGENT}",
             "-w", self._resolve_wordlist(wordlist, "dns"),
             "-o", out_path,
             "-of", "json",
@@ -162,4 +170,6 @@ class FfufRunner(BaseRunner):
         ]
         if kwargs.get("sni"):
             cmd += ["-sni", kwargs["sni"]]
+        if kwargs.get("body_dir"):
+            cmd += ["-od", str(kwargs["body_dir"])]
         return cmd

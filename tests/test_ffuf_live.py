@@ -211,6 +211,6 @@ def test_size_match_with_a_redirecting_baseline_is_not_suppressed() -> None:
                                min_length=150, max_length=150, statuses={302})
     record = build_fingerprint(status_code=302, url="http://h/admin", length=152, words=5, lines=7)
     assert ResponseClassifier(baseline=baseline).classify(record).classification == Classification.INCONCLUSIVE
-    # A size match against an ordinary error baseline is treated as before.
+    # With a 404 baseline the status differs, so equal sizes mean nothing.
     baseline.statuses = {404}
-    assert ResponseClassifier(baseline=baseline).classify(record).classification == Classification.PROBABLE_SOFT_404
+    assert ResponseClassifier(baseline=baseline).classify(record).classification == Classification.PROBABLE_DISCOVERY

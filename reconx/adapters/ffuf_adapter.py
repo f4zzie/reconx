@@ -18,16 +18,17 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from reconx.adapters.base import AdapterContext, AdapterInput, BaseAdapter
-from reconx.adapters.utils import iter_csv_rows, load_json_file, pick_first, safe_int
+from reconx.adapters.utils import iter_csv_rows, load_json_file, pick_first
 from reconx.core.assets import Endpoint, Finding, Host
 from reconx.core.evidence import Evidence, EvidenceBag
 from reconx.core.ffuf_classification import (
     BaselineProfile,
+    BodyEvidence,
     Classification,
     ClassificationResult,
     HttpFingerprint,
     ResponseClassifier,
-    build_fingerprint,
+    fingerprint_from_record,
 )
 from reconx.core.relations import Relation
 from reconx.utils.normalization import canonical_host, normalize_url
@@ -51,9 +52,12 @@ class FfufAdapter(BaseAdapter):
         # keyed by source file path. When absent for a given file, classification
         # falls back to status-code heuristics.
         self._baselines: dict[str, BaselineProfile] = {}
+        # Derived body evidence of the same runs, from context.metadata["ffuf_bodies"].
+        self._bodies: dict[str, dict[str, BodyEvidence]] = {}
 
     async def run(self, item: AdapterInput, context: AdapterContext) -> int:
         self._baselines = self._baselines_from_context(context)
+        self._bodies = self._bodies_from_context(context)
         if item.kind == "path":
             return await self._run_from_path(Path(str(item.value)), context)
         if item.kind == "asset":
@@ -70,21 +74,20 @@ class FfufAdapter(BaseAdapter):
                 if isinstance(value, BaselineProfile):
                     profile = value
                 elif isinstance(value, dict):
-                    profile = BaselineProfile(
-                        sample_count=int(value.get("sample_count", 0)),
-                        median_length=value.get("median_length"),
-                        median_words=value.get("median_words"),
-                        median_lines=value.get("median_lines"),
-                        min_length=value.get("min_length"),
-                        max_length=value.get("max_length"),
-                        statuses=set(value.get("statuses", [])),
-                        titles=set(value.get("titles", [])),
-                        body_hashes=set(value.get("body_hashes", [])),
-                        sample_urls=list(value.get("sample_urls", [])),
-                    )
+                    profile = BaselineProfile.from_dict(value)
                 if profile is not None:
                     baselines[str(key)] = profile
         return baselines
+
+    @staticmethod
+    def _bodies_from_context(context: AdapterContext) -> dict[str, dict[str, BodyEvidence]]:
+        raw = context.metadata.get("ffuf_bodies") if context.metadata else None
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(path): {str(name): BodyEvidence.from_dict(item) for name, item in bodies.items()}
+            for path, bodies in raw.items() if isinstance(bodies, dict)
+        }
 
     def _baseline_for(self, source_path: Path | None) -> BaselineProfile | None:
         if source_path is None:
@@ -107,12 +110,34 @@ class FfufAdapter(BaseAdapter):
         else:
             records = self._load_ffuf_json_records(path)
 
-        for record in records:
+        baseline = self._baseline_for(path)
+        bodies = self._bodies.get(str(path))
+        for record in self._one_per_url(records, baseline, bodies):
+            emitted += await self._emit_record(
+                record, context, source_path=path, baseline=baseline, bodies=bodies)
+        return emitted
+
+    def _one_per_url(
+        self, records: list[dict[str, Any]], baseline: BaselineProfile | None,
+        bodies: dict[str, BodyEvidence] | None,
+    ) -> list[dict[str, Any]]:
+        """Keep the best-supported record for each URL.
+
+        Words such as ``admin`` and ``/admin`` normalise to one endpoint. Two
+        results of one tool are not independent evidence, and merging them
+        would raise the confidence as if they were.
+        """
+
+        best: dict[str, tuple[tuple[bool, float], dict[str, Any]]] = {}
+        for index, record in enumerate(records):
             if not self._looks_like_ffuf_record(record):
                 continue
-            baseline = self._baseline_for(path)
-            emitted += await self._emit_record(record, context, source_path=path, baseline=baseline)
-        return emitted
+            _, result, fingerprint = self._classify_record(record, baseline, bodies)
+            key = normalize_url(fingerprint.url) if fingerprint.url.strip() else f"#{index}"
+            rank = (not result.is_false_positive, result.confidence)
+            if key not in best or rank > best[key][0]:
+                best[key] = (rank, record)
+        return [record for _, record in best.values()]
 
     def _load_ffuf_json_records(self, path: Path) -> list[dict[str, Any]]:
         data = load_json_file(path)
@@ -133,49 +158,22 @@ class FfufAdapter(BaseAdapter):
     # ── Classification ──────────────────────────────────────────────
 
     def _classify_record(
-        self, record: dict[str, Any], baseline: BaselineProfile | None
+        self, record: dict[str, Any], baseline: BaselineProfile | None,
+        bodies: dict[str, BodyEvidence] | None = None,
     ) -> tuple[str, ClassificationResult, HttpFingerprint]:
         """Classify one ffuf record, returning (classification, result, fingerprint).
 
         Runtime and imported records use identical rules.
         """
-        status = safe_int(pick_first(record, ["status", "status_code"])) or 0
-        url = self._logical_url(record) or ""
-        length = safe_int(pick_first(record, ["length"]))
-        words = safe_int(pick_first(record, ["words"]))
-        lines = safe_int(pick_first(record, ["lines"]))
-        redirect_location = pick_first(record, ["redirectlocation", "redirect_location"])
-        content_type = pick_first(record, ["content-type", "content_type"])
-
-        body_sha256 = None
-        raw_body = record.get("body")
-        if isinstance(raw_body, str) and raw_body:
-            import hashlib
-
-            body_sha256 = hashlib.sha256(raw_body.encode("utf-8")).hexdigest()
-        elif isinstance(raw_body, bytes):
-            import hashlib
-
-            body_sha256 = hashlib.sha256(raw_body).hexdigest()
-
-        fingerprint = build_fingerprint(
-            status_code=status,
-            url=url,
-            final_url=url,
-            redirect_location=redirect_location,
-            length=length,
-            words=words,
-            lines=lines,
-            headers={"Content-Type": content_type} if content_type else {},
-        )
-        # Override derived body hash when ffuf captured one (note: ordinary ffuf
-        # JSON output does not contain a body; this path is for enriched input).
-        fingerprint.body_sha256 = body_sha256
-        fingerprint.title = None  # title not available from ffuf JSON alone
-
-        classifier = ResponseClassifier(baseline=baseline)
-        result = classifier.classify(fingerprint)
+        fingerprint = fingerprint_from_record(record, self._logical_url(record) or "", bodies)
+        result = ResponseClassifier(baseline=baseline).classify(fingerprint)
         return result.classification, result, fingerprint
+
+    @staticmethod
+    def _tier(confidence: float) -> str:
+        """The tier the correlation engine gives a single-source finding."""
+
+        return "probable" if confidence >= 0.60 else "raw"
 
     @staticmethod
     def _logical_url(record: dict[str, Any]) -> str | None:
@@ -212,8 +210,9 @@ class FfufAdapter(BaseAdapter):
         *,
         source_path: Path | None,
         baseline: BaselineProfile | None = None,
+        bodies: dict[str, BodyEvidence] | None = None,
     ) -> int:
-        classification, classification_result, fingerprint = self._classify_record(record, baseline)
+        classification, classification_result, fingerprint = self._classify_record(record, baseline, bodies)
 
         url_value = self._logical_url(record)
         if not isinstance(url_value, str) or not url_value.strip():
@@ -251,19 +250,21 @@ class FfufAdapter(BaseAdapter):
         if Classification.is_false_positive(classification):
             return 1  # host only; no endpoint, no finding
 
+        # The classifier's confidence is the only one used from here on.
+        confidence = classification_result.confidence
         endpoint_asset = Endpoint(
             host_id=host_asset.id,
             url=url,
             status_code=status,
-            title=None,
+            title=fingerprint.title,
             technologies=[],
-            confidence=0.66,
+            confidence=confidence,
             evidence=EvidenceBag(
                 [
                     Evidence(
                         source="ffuf",
                         raw=record,
-                        confidence=0.75,
+                        confidence=confidence,
                         note=f"Endpoint discovered via ffuf output ({classification})",
                     )
                 ]
@@ -279,6 +280,13 @@ class FfufAdapter(BaseAdapter):
                 "server": fingerprint.server,
                 "ffuf_classification": classification,
                 "ffuf_classification_reasons": classification_result.reasons,
+                "ffuf_confidence": confidence,
+                # The body itself is gone; this is what the label was based on.
+                "ffuf_body_evidence": {
+                    "sha256": fingerprint.body_sha256,
+                    "comparison": fingerprint.comparison.to_dict() if fingerprint.comparison else None,
+                    "note": fingerprint.body_note,
+                },
                 "input_fuzz": (
                     record["input"]["FUZZ"]
                     if isinstance(record.get("input"), dict) and record["input"].get("FUZZ")
@@ -292,7 +300,7 @@ class FfufAdapter(BaseAdapter):
             source_id=host_asset.id,
             relation_type="exposes",
             target_id=endpoint_asset.id,
-            confidence=0.70,
+            confidence=confidence,
             evidence=endpoint_asset.evidence,
         )
         await context.event_bus.emit(
@@ -306,18 +314,19 @@ class FfufAdapter(BaseAdapter):
         # a finding. Soft-404s and wildcards produce no finding.
         if Classification.is_endpoint_worthy(classification) and status not in self.HARD_404_CODES:
             if 200 <= status < 400:
-                tier = "validated" if classification == Classification.VALID_DISCOVERY else "probable"
+                unsure = classification == Classification.INCONCLUSIVE
+                what = "Unverified endpoint candidate" if unsure else "Discovered reachable endpoint"
                 finding = Finding(
                     target_asset_id=endpoint_asset.id,
-                    title=f"Discovered reachable endpoint from ffuf dataset ({classification})",
+                    title=f"{what} from ffuf dataset ({classification})",
                     severity="info",
                     category="exposure",
                     description=f"Endpoint classified as {classification} in ffuf output.",
-                    tier=tier,
+                    tier=self._tier(confidence),
                     reasoning=f"HTTP status {status}; {'; '.join(classification_result.reasons)}",
-                    confidence=0.58,
+                    confidence=confidence,
                     evidence=endpoint_asset.evidence,
-                    metadata={"status_code": status, "classification": classification},
+                    metadata={"status_code": status, "classification": classification, "ffuf_confidence": confidence},
                 )
                 await self.emit(context, finding)
                 finding_emitted = 1
@@ -326,7 +335,7 @@ class FfufAdapter(BaseAdapter):
                     source_id=endpoint_asset.id,
                     relation_type="vulnerable_to",
                     target_id=finding.id,
-                    confidence=0.55,
+                    confidence=confidence,
                     evidence=finding.evidence,
                 )
                 await context.event_bus.emit(
@@ -343,11 +352,11 @@ class FfufAdapter(BaseAdapter):
                     severity="info",
                     category="exposure",
                     description=f"Endpoint returned HTTP {status}; access requires authentication.",
-                    tier="raw",
+                    tier=self._tier(confidence),
                     reasoning=f"HTTP {status} indicates authentication is required.",
-                    confidence=0.60,
+                    confidence=confidence,
                     evidence=endpoint_asset.evidence,
-                    metadata={"status_code": status, "classification": Classification.AUTH_RESTRICTED},
+                    metadata={"status_code": status, "classification": classification, "ffuf_confidence": confidence},
                 )
                 await self.emit(context, finding)
                 finding_emitted = 1

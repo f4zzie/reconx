@@ -11,6 +11,7 @@ import http.client
 import socket
 import ssl
 import threading
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 
@@ -22,6 +23,7 @@ class PinnedResponse:
     status: int
     headers: dict[str, str]
     body: bytes
+    truncated: bool = False  # the body is larger than max_bytes
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -51,7 +53,8 @@ def _abort(sock: socket.socket) -> None:
 
 
 def fetch(
-    origin: Origin, path: str, *, host_header: str | None = None, timeout: float = 6.0, max_bytes: int = 4096
+    origin: Origin, path: str, *, host_header: str | None = None, timeout: float = 6.0,
+    max_bytes: int = 4096, user_agent: str = "reconx-baseline/1.0",
 ) -> PinnedResponse:
     """GET one path. Raises OSError or http.client.HTTPException on failure."""
 
@@ -70,15 +73,17 @@ def fetch(
         watchdog.start()
         conn.request("GET", path, headers={
             "Host": host_header or origin.host_header,
-            "User-Agent": "reconx-baseline/1.0",
+            "User-Agent": user_agent,
+            "Accept-Encoding": "gzip",
             "Connection": "close",
         })
         response = conn.getresponse()
-        return PinnedResponse(
-            status=response.status,
-            headers={key.lower(): value for key, value in response.getheaders()},
-            body=response.read(max_bytes),
-        )
+        headers = {key.lower(): value for key, value in response.getheaders()}
+        body = response.read(max_bytes + 1)
+        if headers.get("content-encoding", "").lower() == "gzip" and body:
+            # Bounded, so a small response cannot expand without limit.
+            body = zlib.decompressobj(31).decompress(body, max_bytes + 1)
+        return PinnedResponse(response.status, headers, body[:max_bytes], truncated=len(body) > max_bytes)
     finally:
         if watchdog is not None:
             watchdog.cancel()

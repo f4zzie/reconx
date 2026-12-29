@@ -15,7 +15,7 @@ from reconx.core.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
 
-RUN_LOOKUP_KEYS = frozenset({"ffuf_baselines", "host_names"})
+RUN_LOOKUP_KEYS = frozenset({"ffuf_baselines", "ffuf_bodies", "host_names"})
 
 
 @dataclass(slots=True)

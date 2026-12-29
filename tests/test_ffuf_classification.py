@@ -25,9 +25,10 @@ class TestBuildFingerprint:
         body = b"<html><title>Hi</title><body>a b c</body></html>\n"
         fp = build_fingerprint(status_code=200, url="http://x/t", body=body)
         assert fp.length == len(body)
-        assert fp.words == len(body.split())
-        # No trailing-newline bonus when body already ends with \n
-        assert fp.lines == body.count(b"\n") + (0 if body.endswith(b"\n") else 1)
+        # ffuf splits on single spaces and on "\n", so a trailing newline does
+        # add a line; test_ffuf_matrix.py checks this against the real tool.
+        assert fp.words == body.count(b" ") + 1 == 3
+        assert fp.lines == body.count(b"\n") + 1 == 2
         assert fp.title == "Hi"
         assert fp.body_sha256 is not None
 

@@ -132,6 +132,9 @@ class CorrelationEngine:
     def analyze_endpoint(self, endpoint: Endpoint) -> list[Finding]:
         """Generate exposure findings based on endpoint URL patterns."""
 
+        # A finding about an endpoint cannot be more certain than the endpoint,
+        # which matters for ffuf results that may not exist at all.
+        ceiling = endpoint.confidence if "ffuf_confidence" in endpoint.metadata else 1.0
         findings: list[Finding] = []
         for pattern, category, severity in HIGH_VALUE_PATTERNS:
             if re.search(pattern, endpoint.path or "/", flags=re.IGNORECASE):
@@ -139,7 +142,7 @@ class CorrelationEngine:
                 evidence = Evidence(
                     source="correlation.endpoint-pattern",
                     raw={"url": endpoint.url, "pattern": pattern},
-                    confidence=0.78,
+                    confidence=min(0.78, ceiling),
                     note="Path pattern matched a high-value asset indicator",
                 )
                 finding = Finding(
@@ -151,10 +154,10 @@ class CorrelationEngine:
                         "Endpoint path indicates potentially sensitive surface area. "
                         "Requires analyst validation before remediation decisions."
                     ),
-                    tier="probable",
+                    tier="probable" if ceiling >= 0.60 else "raw",
                     reasoning=f"Pattern '{pattern}' matched '{endpoint.path}'",
                     evidence=EvidenceBag([evidence]),
-                    confidence=0.72,
+                    confidence=min(0.72, ceiling),
                     metadata={"endpoint_url": endpoint.url},
                 )
                 findings.append(finding)

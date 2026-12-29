@@ -12,7 +12,6 @@ names are recorded, but receive no traffic unless authorised with ``--scope``.
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import logging
@@ -21,6 +20,8 @@ import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,16 +30,22 @@ from urllib.parse import urlsplit
 from reconx.adapters.utils import pick_first, safe_int
 from reconx.core.ffuf_classification import (
     BaselineProfile,
+    BodyEvidence,
+    Classification,
     FFUFClassification,
     ResponseClassifier,
     build_baseline,
     build_fingerprint,
+    fingerprint_from_record,
+    merge_baselines,
 )
 from reconx.core.scope import Origin, ScopeDecision, ScopeEntry, ScopePolicy
 from reconx.recon.pinned_http import can_connect, fetch
 from reconx.recon.target import Target
 from reconx.runners.base import RunResult
+from reconx.runners.body_capture import capture_bodies
 from reconx.runners.deps import check_tool
+from reconx.runners.ffuf_runner import USER_AGENT, FfufRunner
 from reconx.utils.terminal import clean, escape, show
 
 logger = logging.getLogger(__name__)
@@ -53,6 +60,10 @@ except ImportError:
 
 SSL_PORTS = {443, 8443, 993, 995, 465}
 SMB_PORTS = {139, 445}
+
+BASELINE_PROBES = 6
+# ffuf's own download limit (MAX_DOWNLOAD_SIZE).
+FFUF_MAX_BODY = 5 * 1024 * 1024
 
 # Blocked hosts printed per phase; the full list is always in scope.json.
 MAX_BLOCKED_SHOWN = 15
@@ -96,6 +107,8 @@ class ReconResult:
     # FFUF baselines keyed by output file path, used to classify results with
     # identical rules whether they are displayed live or imported later.
     ffuf_baselines: dict[str, BaselineProfile] = field(default_factory=dict)
+    # Derived body evidence per ffuf output file, by ffuf's "resultfile".
+    ffuf_bodies: dict[str, dict[str, BodyEvidence]] = field(default_factory=dict)
     # Every destination considered, with the reason it was allowed or refused.
     scope_decisions: list[ScopeDecision] = field(default_factory=list)
     # Names known for scanned addresses; nmap runs without DNS, so its XML has none.
@@ -309,7 +322,6 @@ class ReconPipeline:
     # ── Phase: VHost/Subdomain Enum ───────────────────────────────────────
 
     def _phase_vhost_enum(self, r: ReconResult):
-        from reconx.runners.ffuf_runner import FfufRunner
         runner = FfufRunner(self.workspace)
 
         # Vhost discovery only varies the Host header; every request goes to the
@@ -324,17 +336,12 @@ class ReconPipeline:
                 continue
             self._header("FFUF", f"VHost/Subdomain Enum — *.{domain}")
             port_suffix = origin.host_header.removeprefix(origin.host)
-            run = runner.run_live(
-                origin.address, timeout=self._timeout(300), console=self.c, line_filter=self._ffuf_result_filter,
+            run, classified, _ = self._run_ffuf(
+                r, runner, origin.address, origin.url,
                 vhost_domain=domain, url=origin.connect_url, port_suffix=port_suffix,
                 sni=domain if scheme == "https" else None)
 
             if run.output_path:
-                # The word under test is the Host header, so calibrate with random
-                # host names rather than random paths.
-                baseline = self._build_ffuf_baseline(origin.url, vhost_domain=domain)
-                self._collect_ffuf(r, run.output_path, baseline)
-                classified = self._classify_ffuf_results(run.output_path, baseline)
                 subs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
                 for sub in subs:
                     full = f"{sub}.{domain}"
@@ -482,7 +489,6 @@ class ReconPipeline:
     # ── Phase: Dir Enum ───────────────────────────────────────────────────
 
     def _phase_dir_enum(self, r: ReconResult):
-        from reconx.runners.ffuf_runner import FfufRunner
         runner = FfufRunner(self.workspace)
 
         # The target plus every host authorised with --scope. Observed domains and
@@ -496,23 +502,14 @@ class ReconPipeline:
             if origin.address != self.scope.primary_address and not can_connect(origin):
                 self._say(f"    [yellow]⊘ skipped: {origin.address}:{port} is not reachable[/]")
                 continue
-            run = runner.run_live(self.target.value, timeout=self._timeout(300), console=self.c,
-                line_filter=self._ffuf_result_filter,
+            run, classified, baseline = self._run_ffuf(
+                r, runner, self.target.value, base,
                 url=f"{origin.connect_url}/FUZZ", port=port, wordlist=self.wordlist,
                 origin_host=origin.host,
                 host_header=origin.host_header if origin.is_virtual_host else None,
                 sni=origin.host if origin.is_virtual_host and origin.scheme == "https" else None)
             if run.output_path:
-                # Classify against a per-origin baseline so soft-404s and
-                # wildcards are not presented as discovered directories.
-                baseline = self._build_ffuf_baseline(base)
-                self._collect_ffuf(r, run.output_path, baseline)
-                classified = self._classify_ffuf_results(run.output_path, baseline)
-                dirs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
-                if dirs and self.c and HAS_RICH:
-                    self.c.print("\n  [bold green]Found directories:[/]")
-                    for d in dirs:
-                        self.c.print(f"    [bold cyan]• {escape(f'{base}/{d}')}[/]")
+                self._show_ffuf(base, classified, baseline)
             self._done(r, run, f"Port {port}")
 
     def _phase_optional_web_checks(self, r: ReconResult) -> None:
@@ -711,13 +708,101 @@ class ReconPipeline:
 
     # ── FFUF baseline + classification ──────────────────────────────
 
-    def _collect_ffuf(self, r: ReconResult, path: Path, baseline: BaselineProfile) -> None:
-        """Hand one result file and the baseline of its origin to ingestion."""
+    def _show_ffuf(self, base: str, classified: list[FFUFClassification], baseline: BaselineProfile) -> None:
+        """List results by how well they are supported, and count the rejected."""
 
+        if baseline.weakness:
+            self._say(f"    [yellow]⚠ {escape(baseline.weakness)}; results below are unverified[/]")
+        confirmed = [c for c in classified if c.is_endpoint_worthy and c.classification != Classification.INCONCLUSIVE]
+        unsure = [c for c in classified if c.classification == Classification.INCONCLUSIVE]
+        for title, style, items in (
+            ("Found directories:", "bold cyan", confirmed),
+            ("Unverified (cannot be told apart from nonexistent paths):", "yellow", unsure),
+        ):
+            if items:
+                self._say(f"\n  [bold green]{title}[/]")
+            for c in items:
+                note = f"{c.status_code} {c.classification} {c.confidence:.2f}"
+                self._say(f"    [{style}]• {escape(f'{base}/{c.fuzz_value}')}[/] [dim]{note}[/]")
+        rejected = len(classified) - len(confirmed) - len(unsure)
+        if rejected:
+            self._say(f"    [dim]{rejected} result(s) rejected as nonexistent-path responses[/]")
+
+    def _run_ffuf(
+        self, r: ReconResult, runner: FfufRunner, target: str, base: str, *,
+        vhost_domain: str | None = None, **options: Any,
+    ) -> tuple[RunResult, list[FFUFClassification], BaselineProfile]:
+        """Run ffuf on one origin and classify what it reports.
+
+        Results are compared with nonexistent paths of the same origin (or, for
+        virtual hosts, with nonexistent host names), so that soft 404s and
+        wildcards are not presented as discoveries. The baseline comes first:
+        bodies are compared with it while ffuf runs, and then deleted.
+        """
+
+        baseline = self._build_ffuf_baseline(base, vhost_domain=vhost_domain)
+        if vhost_domain:
+            options["vhost_domain"] = vhost_domain
+        with capture_bodies(self.workspace, ResponseClassifier(baseline=baseline), vhost_domain=vhost_domain) as bodies:
+            run = runner.run_live(
+                target, timeout=self._timeout(300), console=self.c, line_filter=self._ffuf_result_filter,
+                body_dir=bodies.path, **options)
+            path = run.output_path
+            evidence = bodies.finish() if path else {}
+        if path is None:
+            return run, [], baseline
+
+        classified = self._classify_ffuf_results(path, baseline, evidence)
+        if self._behaviour_changed(classified, baseline):
+            baseline = self._build_ffuf_baseline(base, vhost_domain=vhost_domain, earlier=baseline)
+            classified = self._classify_ffuf_results(path, baseline, evidence)
         r.output_files.append(path)
         self.ffuf_baselines[str(path)] = r.ffuf_baselines[str(path)] = baseline
+        r.ffuf_bodies[str(path)] = evidence
+        self._write_ffuf_evidence(runner, path, baseline, classified)
+        return run, classified, baseline
 
-    def _build_ffuf_baseline(self, base_url: str, *, vhost_domain: str | None = None) -> BaselineProfile:
+    @staticmethod
+    def _behaviour_changed(classified: list[FFUFClassification], baseline: BaselineProfile) -> bool:
+        """Many errors that no nonexistent path got before the scan.
+
+        Typically a WAF or rate limit that started to block during the scan,
+        whose answers would otherwise look like restricted endpoints.
+        """
+
+        counts = Counter(c.status_code for c in classified if c.status_code >= 400)
+        return any(n >= 10 and status not in baseline.statuses for status, n in counts.items())
+
+    def _write_ffuf_evidence(
+        self, runner: FfufRunner, path: Path, baseline: BaselineProfile, classified: list[FFUFClassification]
+    ) -> None:
+        """Record why each result was accepted or rejected, next to ffuf's file.
+
+        The response bodies are gone by now. The name does not end in ``.json``
+        so that importing a workspace does not mistake it for scanner output.
+        """
+
+        evidence_path = path.with_suffix(".evidence")
+        data = {
+            "source": path.name,
+            "baseline": baseline.to_dict(),
+            "results": [
+                {
+                    "word": c.fuzz_value, "classification": c.classification, "confidence": c.confidence,
+                    "reasons": c.reasons, **c.fingerprint.to_dict(),
+                }
+                for c in classified
+            ],
+        }
+        try:
+            runner.set_aside(evidence_path)
+            evidence_path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        except OSError as exc:
+            self._say(f"    [yellow]⚠ classification evidence not saved: {escape(str(exc))}[/]")
+
+    def _build_ffuf_baseline(
+        self, base_url: str, *, vhost_domain: str | None = None, earlier: BaselineProfile | None = None
+    ) -> BaselineProfile:
         """Probe several random nonexistent paths to build an error baseline.
 
         With ``vhost_domain`` the random part is the virtual host instead of the
@@ -726,7 +811,8 @@ class ReconPipeline:
 
         The baseline is origin-specific: multiple random paths are used so a
         single anomalous error response cannot poison calibration. Failures to
-        connect are tolerated and simply reduce the sample count.
+        connect are tolerated and simply reduce the sample count. ``earlier``
+        is a previous baseline of the same origin to extend.
         """
 
         import random
@@ -740,29 +826,38 @@ class ReconPipeline:
 
         fingerprints = []
         session_seed = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
-        for index in range(6):
-            token = f"reconx-null-{session_seed}-{index}-{random.randint(1000,9999)}"
+        for index in range(BASELINE_PROBES):
+            # Different lengths show how much a page grows with the path it repeats.
+            padding = "".join(random.choice(string.ascii_lowercase) for _ in range(3 + 5 * index))
+            token = f"reconx-null-{session_seed}-{index}-{padding}"
             path, host_header = f"/{token}", origin.host_header
             if vhost_domain:
                 path, host_header = "/", f"{token}.{vhost_domain}{origin.host_header.removeprefix(origin.host)}"
             try:
-                resp = fetch(origin, path, host_header=host_header)
-            except (OSError, http.client.HTTPException, ValueError):
+                resp = fetch(origin, path, host_header=host_header, max_bytes=FFUF_MAX_BODY, user_agent=USER_AGENT)
+            except (OSError, http.client.HTTPException, ValueError, zlib.error):
                 continue
 
+            # ffuf does not read larger bodies: it reports the declared length
+            # with zero words and lines.
+            size: dict[str, Any] = {"body": resp.body}
+            if resp.truncated:
+                size = {"length": safe_int(resp.headers.get("content-length")) or 0, "words": 0, "lines": 0}
             fp = build_fingerprint(
                 status_code=resp.status,
                 url=f"{origin.scheme}://{host_header}{path}",
                 redirect_location=resp.headers.get("location"),
-                body=resp.body,
                 headers=resp.headers,
+                fuzz_value=token,
+                **size,
             )
             fingerprints.append(fp)
 
-        return build_baseline(fingerprints)
+        baseline = build_baseline(fingerprints, requested=BASELINE_PROBES)
+        return merge_baselines(earlier, baseline) if earlier else baseline
 
     def _classify_ffuf_results(
-        self, path: Path, baseline: BaselineProfile | None
+        self, path: Path, baseline: BaselineProfile | None, bodies: dict[str, BodyEvidence] | None = None
     ) -> list[FFUFClassification]:
         """Classify every record in an ffuf JSON output file.
 
@@ -782,50 +877,18 @@ class ReconPipeline:
         for record in records:
             if not isinstance(record, dict):
                 continue
-            status = safe_int(pick_first(record, ["status", "status_code"])) or 0
-            url = pick_first(record, ["url"]) or ""
-            fuzz_value = ""
-            ffuf_input = record.get("input")
-            if isinstance(ffuf_input, dict):
-                fuzz_value = str(ffuf_input.get("FUZZ", "") or "")
-
-            redirect_location = pick_first(record, ["redirectlocation", "redirect_location"])
-            content_type = pick_first(record, ["content-type", "content_type"])
-            length = safe_int(pick_first(record, ["length"]))
-            words = safe_int(pick_first(record, ["words"]))
-            lines = safe_int(pick_first(record, ["lines"]))
-
-            fingerprint = build_fingerprint(
-                status_code=status,
-                url=url,
-                final_url=url,
-                redirect_location=redirect_location,
-                length=length,
-                words=words,
-                lines=lines,
-                headers={"Content-Type": content_type} if content_type else {},
-            )
-            # Extract body_sha256 when the record includes one (enriched input;
-            # ordinary ffuf JSON does not carry a body field).
-            raw_body = record.get("body")
-            if isinstance(raw_body, str) and raw_body:
-                fingerprint.body_sha256 = hashlib.sha256(
-                    raw_body.encode("utf-8")
-                ).hexdigest()
-            elif isinstance(raw_body, bytes):
-                fingerprint.body_sha256 = hashlib.sha256(raw_body).hexdigest()
+            fingerprint = fingerprint_from_record(record, str(pick_first(record, ["url"]) or ""), bodies)
             result = classifier.classify(fingerprint)
             classified.append(FFUFClassification(
-                fuzz_value=fuzz_value,
-                url=url,
-                status_code=status,
+                fuzz_value=fingerprint.fuzz_value,
+                url=fingerprint.url,
+                status_code=fingerprint.status_code,
                 classification=result.classification,
                 confidence=result.confidence,
                 reasons=result.reasons,
                 fingerprint=fingerprint,
             ))
         return classified
-
 
     # ── Output ────────────────────────────────────────────────────────────
 

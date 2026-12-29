@@ -197,6 +197,12 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
                 for path, baseline in recon_result.ffuf_baselines.items()
             }
 
+        if recon_result.ffuf_bodies:
+            extra_context_metadata["ffuf_bodies"] = {
+                path: {name: evidence.to_dict() for name, evidence in bodies.items()}
+                for path, bodies in recon_result.ffuf_bodies.items()
+            }
+
         orchestrator = Orchestrator(settings=settings)
         try:
             summary = orchestrator.ingest_sync(

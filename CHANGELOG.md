@@ -4,6 +4,13 @@
 
 ### Changed
 
+- **FFUF classification**: Results are compared only with nonexistent paths of
+  the same status, by redirect target or by title, markup, text and size
+  together. 401/403 and redirect wildcards are recognised, a shared title alone
+  no longer hides real pages, and a missing baseline limits the confidence.
+- **FFUF confidence**: Endpoints, relations and findings carry the confidence of
+  the classifier instead of fixed values. One FFUF result alone is at most
+  `probable`, and `raw` below 0.60.
 - **Scope is default-deny**: Discovered names (PTR, certificates, redirects,
   subfinder, vhost fuzzing) are no longer scanned automatically. Authorise them
   with `--scope`. No tool is asked to follow redirects to another
@@ -33,6 +40,9 @@
 
 ### Added
 
+- **FFUF response bodies**: Captured with `-od` in a private directory with disk
+  limits, reduced to derived evidence and deleted during the scan. The evidence
+  for every decision is saved as `ffuf_*.evidence`.
 - **FFUF response classification** (`reconx/core/ffuf_classification.py`):
   Classifies directory-enumeration responses into `valid_discovery`,
   `probable_discovery`, `auth_restricted`, `inconclusive`, `hard_404`,

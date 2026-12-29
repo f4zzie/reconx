@@ -137,7 +137,7 @@ class BaseRunner(ABC):
 
         cmd = self.build_command(target, **kwargs)
         out_path = self.output_path_for(target, **kwargs)
-        self._set_aside(out_path)
+        self.set_aside(out_path)
         try:
             outcome = execute(
                 cmd, cwd=self.workspace, timeout=timeout, on_line=on_line, stdin_data=stdin_data,
@@ -150,7 +150,7 @@ class BaseRunner(ABC):
         return self._judge(out_path, outcome, timeout)
 
     @staticmethod
-    def _set_aside(path: Path) -> None:
+    def set_aside(path: Path) -> None:
         """Move an earlier result out of the way, so that any file found after
         the run was written by it. Earlier evidence is renamed, not deleted."""
 
