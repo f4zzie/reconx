@@ -4,6 +4,19 @@
 
 ### Changed
 
+- **Finding status**: Findings are `confirmed`, `potential_exposure`,
+  `unverified_intelligence` or `observation`. Confirmation needs direct evidence;
+  version matches and path names never reach it.
+- **Sensitive paths**: Judged by the HTTP response instead of the name alone. A 404
+  gives no finding and 401/403 is an observation. Severities are lower.
+- **CVE matching**: Uses exact products and affected version ranges. Versions
+  outside a range no longer match, and distribution packages are marked.
+- **CVE dataset format**: `version_pattern` is replaced by version ranges. Custom
+  datasets in the old format are refused with a warning.
+- **`vulnerable_to` relations** exist only for confirmed findings. FFUF
+  discoveries have the category `discovery` instead of `exposure`.
+- **Old databases**: Ingesting into an existing database removes derived findings
+  about the same assets that the evidence does not support.
 - **FFUF classification**: Results are compared only with nonexistent paths of
   the same status, by redirect target or by title, markup, text and size
   together. 401/403 and redirect wildcards are recognised, a shared title alone
@@ -61,6 +74,13 @@
 
 ### Fixed
 
+- Live scans never loaded the CVE dataset. It now ships with the package and is
+  found from any directory; a missing or invalid dataset is reported.
+- Wrong CVE records: CVE-2023-5072 (JSON-Java) was listed for PostgreSQL and
+  CVE-2023-45853 (zlib MiniZip) for Dovecot. Ranges and severities follow the NVD.
+- CPE 2.2 names such as `cpe:/a:openbsd:openssh:8.9p1` were misread.
+- Repeating the final analysis raised the confidence of findings.
+- `cve_enrichment_enabled` and `high_value_path_rules_enabled` now have an effect.
 - Live FFUF results and their baselines now reach the asset graph, with one file
   per port and virtual host.
 - Timeouts and cancellation stop the whole process group of a tool.

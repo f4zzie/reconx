@@ -19,7 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from reconx.adapters.base import AdapterContext, AdapterInput, BaseAdapter
 from reconx.adapters.utils import iter_csv_rows, load_json_file, pick_first
-from reconx.core.assets import Endpoint, Finding, Host
+from reconx.core.assets import OBSERVATION, UNVERIFIED_INTELLIGENCE, Endpoint, Finding, Host
 from reconx.core.evidence import Evidence, EvidenceBag
 from reconx.core.ffuf_classification import (
     BaselineProfile,
@@ -320,7 +320,8 @@ class FfufAdapter(BaseAdapter):
                     target_asset_id=endpoint_asset.id,
                     title=f"{what} from ffuf dataset ({classification})",
                     severity="info",
-                    category="exposure",
+                    category="discovery",
+                    status=UNVERIFIED_INTELLIGENCE if unsure else OBSERVATION,
                     description=f"Endpoint classified as {classification} in ffuf output.",
                     tier=self._tier(confidence),
                     reasoning=f"HTTP status {status}; {'; '.join(classification_result.reasons)}",
@@ -330,19 +331,6 @@ class FfufAdapter(BaseAdapter):
                 )
                 await self.emit(context, finding)
                 finding_emitted = 1
-
-                vuln_relation = Relation(
-                    source_id=endpoint_asset.id,
-                    relation_type="vulnerable_to",
-                    target_id=finding.id,
-                    confidence=confidence,
-                    evidence=finding.evidence,
-                )
-                await context.event_bus.emit(
-                    "relation.created",
-                    vuln_relation,
-                    metadata={"run_id": context.run_id, "source": self.name},
-                )
             elif status in (401, 403):
                 # Auth-restricted endpoint: preserved as an observation but not
                 # presented as a reachable discovery.
@@ -350,10 +338,11 @@ class FfufAdapter(BaseAdapter):
                     target_asset_id=endpoint_asset.id,
                     title=f"Authentication-restricted endpoint (HTTP {status})",
                     severity="info",
-                    category="exposure",
+                    category="discovery",
+                    status=OBSERVATION,
                     description=f"Endpoint returned HTTP {status}; access requires authentication.",
                     tier=self._tier(confidence),
-                    reasoning=f"HTTP {status} indicates authentication is required.",
+                    reasoning=f"HTTP {status} refuses access, which is not a vulnerability.",
                     confidence=confidence,
                     evidence=endpoint_asset.evidence,
                     metadata={"status_code": status, "classification": classification, "ffuf_confidence": confidence},

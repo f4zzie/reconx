@@ -1,207 +1,194 @@
 """Correlation and enrichment logic for defensive ASM findings.
 
-The correlator turns independent scanner observations into prioritized findings
-with consistent tiers (validated/probable/raw). It also performs lightweight
-CVE enrichment by mapping service fingerprints to local CVE entries.
+The correlator turns scanner observations into findings that say what they claim
+(status) and how certain they are (confidence, and the tier derived from it). It
+also holds the lookup of affected versions in the local CVE dataset.
 """
 
 from __future__ import annotations
 
-import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from reconx.core.assets import Endpoint, Finding, Host, Service
+from reconx.core.assets import (
+    CONFIRMED,
+    OBSERVATION,
+    POTENTIAL_EXPOSURE,
+    UNVERIFIED_INTELLIGENCE,
+    Endpoint,
+    Finding,
+    Host,
+    Service,
+)
 from reconx.core.evidence import Evidence, EvidenceBag
-from reconx.utils.normalization import clamp_confidence, normalize_severity
+from reconx.enrichment.dataset import CVERecord, Dataset, DatasetError, DatasetInfo, load_dataset
+from reconx.enrichment.versions import VersionRange, VersionReading
 
 
-HIGH_VALUE_PATTERNS: list[tuple[str, str, str]] = [
-    (r"/(admin|administrator|control-panel|cpanel)($|/)", "admin-panel", "high"),
-    (r"/(login|signin|auth)($|/)", "login-page", "medium"),
-    (r"/(\.env|config\.php|backup|dump\.sql|\.git)($|/)", "exposed-file", "critical"),
+ENDPOINT_PATTERN_SOURCE = "correlation.endpoint-pattern"
+
+# Paths worth a look, by what they usually are.
+HIGH_VALUE_PATTERNS: list[tuple[str, str]] = [
+    (r"/(admin|administrator|control-panel|cpanel)($|/)", "admin-panel"),
+    (r"/(login|signin|auth)($|/)", "login-page"),
+    (r"/(\.env|config\.php|backup|dump\.sql|\.git)($|/)", "sensitive-file"),
 ]
+_KIND_NAMES = {"admin-panel": "an admin panel", "login-page": "a login page", "sensitive-file": "a sensitive file"}
+# Files whose content is never an HTML page. Directories may show a listing.
+_NEVER_HTML = re.compile(r"/(\.env|config\.php|dump\.sql)$", re.IGNORECASE)
 
 
-@dataclass(slots=True)
-class CVERecord:
-    """Minimal CVE dataset record used by the local matcher."""
+@dataclass(frozen=True, slots=True)
+class Assessment:
+    """What one response says about a high-value path."""
 
-    cve_id: str
-    product: str
-    version_pattern: str | None
+    label: str
+    status: str
     severity: str
-    description: str
-    references: list[str] = field(default_factory=list)
-    cpe: list[str] = field(default_factory=list)
+    confidence: float
+    reason: str
+
+
+def _outcome(status: int | None) -> str:
+    """Reduce an HTTP status to what it means for access to the path."""
+
+    if status is None:
+        return "unknown"
+    if 200 <= status < 300 and status not in (204, 205):
+        return "served"
+    if 300 <= status < 400:
+        return "redirected"
+    if status in (401, 403, 407):
+        return "refused"
+    return "absent"
+
+
+@dataclass(frozen=True, slots=True)
+class CVEMatch:
+    """One CVE whose affected range contains the reported version."""
+
+    record: CVERecord
+    range: VersionRange
 
 
 class CVEProvider:
-    """Local CVE provider loaded from JSON dataset."""
+    """Looks up CVEs by exact vendor, product and version range.
+
+    Without a path the provider is empty. ``load`` never raises: a dataset that
+    cannot be used leaves the reason in ``problem`` for the caller to report.
+    """
 
     def __init__(self, dataset_path: Path | None = None) -> None:
-        self._records: list[CVERecord] = []
+        self.info: DatasetInfo | None = None
+        self.problem: str | None = None
+        self._records: tuple[CVERecord, ...] = ()
         if dataset_path:
-            self.load_dataset(dataset_path)
+            self._use(load_dataset(dataset_path))
 
-    def load_dataset(self, dataset_path: Path) -> None:
-        """Load CVE records from JSON file.
+    @classmethod
+    def load(cls, configured_path: str | Path | None = None) -> CVEProvider:
+        """Open the configured dataset, or the bundled one if none is configured."""
 
-        Expected schema is a list of objects with keys matching CVERecord.
-        """
+        provider = cls()
+        try:
+            provider._use(load_dataset(configured_path))
+        except DatasetError as exc:
+            provider.problem = str(exc)
+        return provider
 
-        data = json.loads(dataset_path.read_text(encoding="utf-8"))
-        records: list[CVERecord] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            cve_id = str(item.get("cve_id", "")).upper()
-            product = str(item.get("product", "")).strip().lower()
-            if not cve_id or not product:
-                continue
-            records.append(
-                CVERecord(
-                    cve_id=cve_id,
-                    product=product,
-                    version_pattern=item.get("version_pattern"),
-                    severity=normalize_severity(item.get("severity")),
-                    description=str(item.get("description", "")),
-                    references=list(item.get("references", [])),
-                    cpe=list(item.get("cpe", [])),
-                )
-            )
-        self._records = records
+    def _use(self, dataset: Dataset) -> None:
+        self.info, self._records = dataset.info, dataset.records
 
-    def match(self, product: str, version: str | None = None) -> list[tuple[CVERecord, float, str]]:
-        """Return matched CVEs with score and reasoning string."""
+    def __len__(self) -> int:
+        return len(self._records)
 
-        normalized_product = product.strip().lower()
-        normalized_version = version.strip().lower() if version else None
-        matches: list[tuple[CVERecord, float, str]] = []
+    def knows(self, vendor: str, product: str) -> bool:
+        """Whether the dataset holds any CVE for this product."""
+
+        return any((a.vendor, a.product) == (vendor, product) for r in self._records for a in r.affected)
+
+    def match(
+        self, vendor: str, product: str, reading: VersionReading
+    ) -> tuple[list[CVEMatch], list[CVERecord]]:
+        """Return the CVEs that apply to a version, and those that cannot be decided."""
+
+        matches: list[CVEMatch] = []
+        undecided: list[CVERecord] = []
         for record in self._records:
-            if record.product != normalized_product:
-                continue
-
-            if not record.version_pattern:
-                matches.append((record, 0.60, "Product match"))
-                continue
-
-            if normalized_version and self._version_matches(normalized_version, record.version_pattern):
-                matches.append((record, 0.85, f"Product+version match ({record.version_pattern})"))
-            elif normalized_version:
-                # Partial product match only when version does not fit pattern.
-                matches.append((record, 0.35, f"Product matched; version {normalized_version} outside pattern"))
-
-        # Highest confidence first
-        matches.sort(key=lambda item: item[1], reverse=True)
-        return matches
-
-    @staticmethod
-    def _version_matches(version: str, pattern: str) -> bool:
-        """Heuristic version matcher supporting prefix, exact, and regex-like patterns."""
-
-        cleaned_pattern = pattern.strip()
-        if cleaned_pattern.endswith(".*"):
-            return version.startswith(cleaned_pattern[:-2])
-        if cleaned_pattern.startswith("^"):
-            try:
-                return re.search(cleaned_pattern, version) is not None
-            except re.error:
-                return False
-        return version == cleaned_pattern
+            ranges = [r for a in record.affected if (a.vendor, a.product) == (vendor, product) for r in a.ranges]
+            verdicts = [(candidate, candidate.verdict(reading)) for candidate in ranges]
+            hit = next((candidate for candidate, verdict in verdicts if verdict), None)
+            if hit is not None:
+                matches.append(CVEMatch(record, hit))
+            elif any(verdict is None for _, verdict in verdicts):
+                undecided.append(record)
+        return matches, undecided
 
 
 class CorrelationEngine:
     """Cross-asset correlation and enrichment routines."""
 
-    def __init__(self, cve_provider: CVEProvider | None = None) -> None:
-        self._cve_provider = cve_provider or CVEProvider()
-
     def classify_finding_tier(self, finding: Finding) -> str:
-        """Classify output tier from confidence and evidence diversity."""
+        """Classify output tier from confidence, evidence diversity and status.
 
+        Version matches, exposures and discoveries are never ``validated`` by
+        confidence alone: that takes evidence of the flaw itself.
+        """
+
+        if finding.status == CONFIRMED:
+            return "validated"
         source_count = finding.evidence.source_count()
-        if finding.confidence >= 0.85 and source_count >= 2:
+        needs_proof = bool(finding.cve_ids) or finding.category in {"cve", "exposure", "discovery"}
+        if finding.confidence >= 0.85 and source_count >= 2 and not needs_proof:
             return "validated"
         if finding.confidence >= 0.60:
             return "probable"
         return "raw"
 
     def analyze_endpoint(self, endpoint: Endpoint) -> list[Finding]:
-        """Generate exposure findings based on endpoint URL patterns."""
+        """Assess endpoints with a high-value path by how the server answered."""
 
-        # A finding about an endpoint cannot be more certain than the endpoint,
-        # which matters for ffuf results that may not exist at all.
-        ceiling = endpoint.confidence if "ffuf_confidence" in endpoint.metadata else 1.0
         findings: list[Finding] = []
-        for pattern, category, severity in HIGH_VALUE_PATTERNS:
-            if re.search(pattern, endpoint.path or "/", flags=re.IGNORECASE):
-                title = f"High-value endpoint pattern detected: {category}"
-                evidence = Evidence(
-                    source="correlation.endpoint-pattern",
-                    raw={"url": endpoint.url, "pattern": pattern},
-                    confidence=min(0.78, ceiling),
-                    note="Path pattern matched a high-value asset indicator",
-                )
-                finding = Finding(
-                    target_asset_id=endpoint.id,
-                    title=title,
-                    severity=severity,
-                    category="exposure",
-                    description=(
-                        "Endpoint path indicates potentially sensitive surface area. "
-                        "Requires analyst validation before remediation decisions."
-                    ),
-                    tier="probable" if ceiling >= 0.60 else "raw",
-                    reasoning=f"Pattern '{pattern}' matched '{endpoint.path}'",
-                    evidence=EvidenceBag([evidence]),
-                    confidence=min(0.72, ceiling),
-                    metadata={"endpoint_url": endpoint.url},
-                )
-                findings.append(finding)
-        return findings
-
-    def enrich_service_with_cves(self, service: Service) -> list[Finding]:
-        """Generate CVE findings from service product/version fingerprints."""
-
-        if not service.product:
-            return []
-
-        matches = self._cve_provider.match(service.product, service.version)
-        findings: list[Finding] = []
-        for record, score, reason in matches:
+        statuses = _observed_statuses(endpoint)
+        for pattern, kind in HIGH_VALUE_PATTERNS:
+            if not re.search(pattern, endpoint.path or "/", flags=re.IGNORECASE):
+                continue
+            assessment = _assess(kind, endpoint, statuses)
+            if assessment is None:
+                continue
+            # A finding about an endpoint cannot be more certain than the endpoint.
+            confidence = min(assessment.confidence, endpoint.confidence)
             evidence = Evidence(
-                source="correlation.cve-enrichment",
+                source=ENDPOINT_PATTERN_SOURCE,
                 raw={
-                    "service": service.name,
-                    "product": service.product,
-                    "version": service.version,
-                    "matched_cve": record.cve_id,
+                    "url": endpoint.url,
+                    "pattern": pattern,
+                    "status_codes": statuses,
+                    "content_type": endpoint.metadata.get("content_type"),
+                    "content_length": _length(endpoint),
+                    "ffuf_classification": endpoint.metadata.get("ffuf_classification"),
+                    "observed_by": endpoint.evidence.provenance(),
                 },
-                confidence=score,
-                note=reason,
+                confidence=confidence,
+                note=assessment.reason,
             )
-            finding = Finding(
-                target_asset_id=service.id,
-                title=f"Potential vulnerable component: {record.cve_id}",
-                severity=record.severity,
-                category="cve",
-                description=record.description,
-                cve_ids=[record.cve_id],
-                references=list(record.references),
-                tier="probable" if score >= 0.65 else "raw",
-                reasoning=reason,
+            findings.append(Finding(
+                target_asset_id=endpoint.id,
+                title=f"High-value endpoint pattern detected: {assessment.label}",
+                severity=assessment.severity,
+                category="discovery" if assessment.status == OBSERVATION else "exposure",
+                description=(
+                    "The path name suggests a sensitive resource. "
+                    "Requires analyst validation before remediation decisions."
+                ),
+                status=assessment.status,
+                tier="probable" if confidence >= 0.60 else "raw",
+                reasoning=f"Path '{endpoint.path}' is named like {_KIND_NAMES[kind]}; {assessment.reason}",
                 evidence=EvidenceBag([evidence]),
-                confidence=clamp_confidence(score),
-                metadata={
-                    "product": service.product,
-                    "version": service.version,
-                    "matched_cpe": record.cpe,
-                },
-            )
-            findings.append(finding)
+                confidence=confidence,
+                metadata={"endpoint_url": endpoint.url, "status_codes": statuses},
+            ))
         return findings
 
     def correlate_findings(
@@ -211,7 +198,10 @@ class CorrelationEngine:
         endpoints: list[Endpoint],
         services: list[Service],
     ) -> list[Finding]:
-        """Apply final confidence and tier adjustments on merged findings."""
+        """Set the tags and tiers of merged findings.
+
+        The result depends only on the findings, so repeating it changes nothing.
+        """
 
         endpoint_ids = {endpoint.id for endpoint in endpoints}
         service_ids = {service.id for service in services}
@@ -225,15 +215,13 @@ class CorrelationEngine:
             if finding.target_asset_id in host_ids:
                 finding.tags.add("host-surface")
 
-            if finding.category == "cve" and finding.cve_ids:
+            finding.tags.discard("vulnerability")
+            finding.tags.discard("priority")
+            if finding.status == CONFIRMED:
                 finding.tags.add("vulnerability")
-            if finding.severity in {"high", "critical"}:
+            if finding.severity in {"high", "critical"} and finding.status in {CONFIRMED, POTENTIAL_EXPOSURE}:
                 finding.tags.add("priority")
 
-            # Encourage validated tier when multiple evidence sources corroborate.
-            source_count = finding.evidence.source_count()
-            if source_count >= 2:
-                finding.confidence = clamp_confidence(finding.confidence + 0.10)
             finding.tier = self.classify_finding_tier(finding)
 
         findings.sort(
@@ -244,3 +232,60 @@ class CorrelationEngine:
             reverse=True,
         )
         return findings
+
+
+def _length(endpoint: Endpoint) -> int | None:
+    value = endpoint.metadata.get("content_length", endpoint.metadata.get("length"))
+    return value if isinstance(value, int) else None
+
+
+def _observed_statuses(endpoint: Endpoint) -> list[int]:
+    """Every HTTP status recorded for this URL, by any tool."""
+
+    found = {str(endpoint.status_code)}
+    for item in endpoint.evidence.items:
+        if isinstance(item.raw, dict):
+            found.add(str(item.raw.get("status_code", item.raw.get("status"))))
+    return sorted({int(status) for status in found if status.isdigit()} - {0})
+
+
+def _assess(kind: str, endpoint: Endpoint, statuses: list[int]) -> Assessment | None:
+    """Judge a high-value path; None when the responses show nothing there."""
+
+    outcomes = {_outcome(status) for status in statuses} or {"unknown"}
+    label = "possibly exposed file" if kind == "sensitive-file" else kind
+    seen = " and ".join(f"HTTP {status}" for status in statuses)
+    if outcomes == {"absent"}:
+        return None
+    if len(outcomes) > 1:
+        return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.40, f"the responses disagree ({seen})")
+    if outcomes == {"unknown"}:
+        return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.50,
+                          "no HTTP response was recorded, only the name of the path matched")
+    if outcomes == {"refused"}:
+        return Assessment(f"access-restricted {kind}", OBSERVATION, "info", 0.70,
+                          f"{seen} refuses access, so nothing is exposed by this response")
+    unsure = endpoint.metadata.get("ffuf_classification") == "inconclusive"
+    if outcomes == {"redirected"}:
+        status = UNVERIFIED_INTELLIGENCE if kind == "sensitive-file" or unsure else OBSERVATION
+        return Assessment(label, status, "low" if kind == "sensitive-file" else "info", 0.50,
+                          f"{seen} only redirects, the target was not examined")
+    if unsure:
+        return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.50,
+                          f"{seen}, but the response could not be told apart from an error page")
+    if kind == "login-page":
+        return Assessment(label, OBSERVATION, "info", 0.70, f"{seen}; login pages are meant to be reachable")
+    if kind == "admin-panel":
+        return Assessment(label, POTENTIAL_EXPOSURE, "medium", 0.70,
+                          f"{seen}, reachable; whether it asks for credentials was not checked")
+    if _length(endpoint) == 0:
+        return None
+    if _NEVER_HTML.search(endpoint.path or ""):
+        content_type = str(endpoint.metadata.get("content_type") or "").lower()
+        if "html" in content_type:
+            return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.40,
+                              f"{seen}, but as an HTML page, which is not what this file contains")
+        if not content_type and (endpoint.path or "").lower().endswith(".php"):
+            return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.40,
+                              f"{seen}, which a PHP script also returns when it runs without showing its source")
+    return Assessment(label, POTENTIAL_EXPOSURE, "high", 0.70, f"{seen}, reachable; its content was not checked")

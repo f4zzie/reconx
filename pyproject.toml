@@ -50,6 +50,9 @@ Documentation = "https://github.com/fireb3nder/reconx#readme"
 [tool.setuptools.packages.find]
 include = ["reconx*"]
 
+[tool.setuptools.package-data]
+reconx = ["data/*.json"]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 120

@@ -38,6 +38,21 @@ FINDING_TIER_ORDER: dict[str, int] = {
 }
 
 
+# What a finding claims, from the weakest to the strongest statement.
+OBSERVATION = "observation"
+UNVERIFIED_INTELLIGENCE = "unverified_intelligence"
+POTENTIAL_EXPOSURE = "potential_exposure"
+CONFIRMED = "confirmed"
+
+FINDING_STATUS_LABELS: dict[str, str] = {
+    OBSERVATION: "Observation",
+    UNVERIFIED_INTELLIGENCE: "Unverified intelligence",
+    POTENTIAL_EXPOSURE: "Potential exposure",
+    CONFIRMED: "Confirmed",
+}
+FINDING_STATUS_ORDER: dict[str, int] = {status: rank for rank, status in enumerate(FINDING_STATUS_LABELS)}
+
+
 def normalize_tier(value: str | None) -> str:
     """Normalize finding output tier into a known finite set."""
 
@@ -466,6 +481,8 @@ class Finding(BaseAsset):
     external_id: str | None = None
     tier: str = "raw"
     reasoning: str | None = None
+    # Findings that do not say what they claim are unverified.
+    status: str = UNVERIFIED_INTELLIGENCE
 
     ASSET_TYPE: ClassVar[str] = "finding"
 
@@ -478,7 +495,32 @@ class Finding(BaseAsset):
         self.references = sorted({item.strip() for item in self.references if item and item.strip()})
         self.tier = normalize_tier(self.tier)
         self.reasoning = self.reasoning.strip() if self.reasoning else None
+        self.status = self._supported_status(self.status)
         super().__post_init__()
+
+    def _supported_status(self, status: str) -> str:
+        """The claimed status, unless it needs evidence that is not there."""
+
+        if status not in FINDING_STATUS_ORDER:
+            return UNVERIFIED_INTELLIGENCE
+        if status == CONFIRMED and not any(item.is_direct for item in self.evidence.items):
+            return UNVERIFIED_INTELLIGENCE if self.cve_ids else POTENTIAL_EXPOSURE
+        return status
+
+    def _recompute_confidence(self) -> None:
+        """Combine evidence per source: one source repeating itself adds nothing."""
+
+        strongest: dict[str, float] = {}
+        for item in self.evidence.items:
+            strongest[item.source] = max(strongest.get(item.source, 0.0), clamp_confidence(item.confidence))
+        if len(strongest) < 2:
+            self.confidence = clamp_confidence(max(self.confidence, *(0.9 * v for v in strongest.values()), 0.0))
+            return
+        doubt = 1.0
+        for value in strongest.values():
+            doubt *= 1.0 - 0.9 * value
+        bonus = min(0.20, 0.04 * (len(strongest) - 1))
+        self.confidence = clamp_confidence(max(self.confidence, 1.0 - doubt + bonus))
 
     def canonical_parts(self) -> tuple[str, ...]:
         external = self.external_id or "no-external"
@@ -514,6 +556,14 @@ class Finding(BaseAsset):
             self.references = sorted(merged_refs)
             changed = True
 
+        # The evidence is merged already, so a confirmation brings its proof along.
+        status = max(self.status, incoming.status, key=lambda s: FINDING_STATUS_ORDER.get(s, 0))
+        status = self._supported_status(status)
+        if status != self.status:
+            self.status = status
+            self.reasoning = incoming.reasoning or self.reasoning
+            changed = True
+
         next_tier = stronger_tier(self.tier, incoming.tier)
         if next_tier != self.tier:
             self.tier = next_tier
@@ -532,6 +582,7 @@ class Finding(BaseAsset):
             "references": self.references,
             "external_id": self.external_id,
             "tier": self.tier,
+            "status": self.status,
             "reasoning": self.reasoning,
         }
 
@@ -619,6 +670,7 @@ def asset_from_dict(data: dict[str, Any]) -> BaseAsset:
             external_id=data.get("external_id"),
             tier=str(data.get("tier", "raw")),
             reasoning=data.get("reasoning"),
+            status=str(data.get("status", UNVERIFIED_INTELLIGENCE)),
             **common,
         )
     else:

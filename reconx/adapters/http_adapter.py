@@ -141,6 +141,7 @@ class HttpAdapter(BaseAdapter):
             evidence=EvidenceBag([endpoint_evidence]),
             metadata={
                 "source_file": str(source_path) if source_path else None,
+                "content_type": pick_first(record, ["content_type", "content-type"]),
                 "content_length": safe_int(pick_first(record, ["content_length", "length"])),
             },
         )

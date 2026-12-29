@@ -277,6 +277,16 @@ class Storage:
         )
         self._conn.commit()
 
+    def delete(self, asset_ids: Iterable[str], relation_ids: Iterable[str]) -> None:
+        """Delete assets with all their relations, and single relations."""
+
+        with self._conn:
+            for asset_id in asset_ids:
+                self._conn.execute("DELETE FROM relations WHERE source_id = ? OR target_id = ?", (asset_id, asset_id))
+                self._conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+            for relation_id in relation_ids:
+                self._conn.execute("DELETE FROM relations WHERE id = ?", (relation_id,))
+
     def persist_event(
         self,
         event_id: str,

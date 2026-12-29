@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from reconx.cli.commands import print_summary, run_ingest_command
+from reconx.cli.commands import print_summary, print_warnings, run_ingest_command
 from reconx.config.settings import load_settings
 from reconx.core.scope import ScopeEntry, parse_scope_entry
 from reconx.utils.logging import configure_logging
@@ -108,6 +108,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+MAX_FINDINGS_SHOWN = 20
+
+
 def _run_active_scan(args: argparse.Namespace, settings) -> int:
     """Execute active recon pipeline."""
     from reconx.recon.target import parse_target
@@ -183,9 +186,6 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
 
         settings.storage.db_path = str(workspace / "reconx.db")
         settings.storage.export_dir = str(workspace)
-        settings.correlation.cve_dataset_path = str(
-            Path(__file__).parent.parent / "samples" / "cve_dataset.json"
-        )
         settings.ui.enabled = False
 
         extra_context_metadata: dict[str, Any] = {}
@@ -216,18 +216,36 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
                 extra_context_metadata=extra_context_metadata or None,
             )
 
-            # Show key findings on screen
-            if console and HAS_RICH and summary.finding_counts_by_tier:
-                console.print("\n  [bold white on blue] FINDINGS [/] [bold]Analysis Summary[/]")
-                total = sum(summary.asset_counts.values())
-                console.print(f"    [dim]Assets:[/] {total}  [dim]Relations:[/] {summary.relation_count}")
-                for tier, count in summary.finding_counts_by_tier.items():
-                    color = "green" if tier == "validated" else "yellow" if tier == "probable" else "dim"
-                    console.print(f"    [{color}]{tier}: {count}[/]")
+            print_warnings(summary)
+
+            _print_findings(summary, orchestrator.findings(), console)
         finally:
             orchestrator.close()
 
     return _scan_exit_code(recon_result, console)
+
+
+def _print_findings(summary: Any, findings: list[Any], console: Any) -> None:
+    """Show how many findings claim what, and the ones that need attention."""
+
+    from reconx.core.assets import FINDING_STATUS_LABELS, OBSERVATION
+    from reconx.ui.console import FINDING_STATUS_COLORS, ConsoleRenderer
+
+    def line(text: str, style: str) -> None:
+        if console and HAS_RICH:
+            console.print(text, style=style, markup=False)
+        else:
+            sys.stdout.write(f"{text}\n")
+
+    line("\n  FINDINGS  Analysis Summary", "bold")
+    line(f"    Assets: {sum(summary.asset_counts.values())}  Relations: {summary.relation_count}", "dim")
+    for status, count in summary.finding_counts_by_status.items():
+        line(f"    {FINDING_STATUS_LABELS[status]}: {count}", FINDING_STATUS_COLORS.get(status, "dim"))
+    # Plain discoveries were listed while scanning.
+    notable = [item for item in findings if item[0].status != OBSERVATION]
+    ConsoleRenderer().print_findings_summary(notable[:MAX_FINDINGS_SHOWN])
+    if len(notable) > MAX_FINDINGS_SHOWN:
+        line(f"    {len(notable) - MAX_FINDINGS_SHOWN} more in analysis.json", "dim")
 
 
 def _scan_exit_code(result: Any, console: Any) -> int:
@@ -275,6 +293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "ingest":
         summary = run_ingest_command(args, settings)
+        print_warnings(summary)
         print_summary(summary, as_json=not args.text)
         return 0
 

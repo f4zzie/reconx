@@ -1,8 +1,9 @@
-"""Heuristic CPE candidate generator for service fingerprints.
+"""Identify the software behind a service fingerprint.
 
-CPE strings follow ``cpe:2.3:a:VENDOR:PRODUCT:VERSION:*:*:*:*:*:*:*``.
-This module uses curated vendor mappings + heuristic rules to produce
-candidate CPEs from scanner fingerprints.
+Every candidate says where its identity comes from. Only exact vendor/product
+names count: a scanner CPE, or a product string from the curated table. Guessed
+and ambiguous names stay in the list for the analyst, with ``matchable`` unset,
+and are never looked up in the CVE dataset.
 """
 
 from __future__ import annotations
@@ -10,31 +11,46 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from reconx.enrichment.cpe import CPE, parse_cpe
+from reconx.enrichment.versions import VersionReading, read_version
+
+# Exact product strings, as written by Nmap and by HTTP Server headers.
 KNOWN_VENDORS: dict[str, tuple[str, str]] = {
-    "apache": ("apache", "http_server"),
     "apache httpd": ("apache", "http_server"),
-    "nginx": ("nginx", "nginx"),
+    "nginx": ("f5", "nginx"),
     "openresty": ("openresty", "openresty"),
+    "openresty web app server": ("openresty", "openresty"),
     "lighttpd": ("lighttpd", "lighttpd"),
     "microsoft iis": ("microsoft", "internet_information_services"),
+    "microsoft-iis": ("microsoft", "internet_information_services"),
+    "microsoft iis httpd": ("microsoft", "internet_information_services"),
     "iis": ("microsoft", "internet_information_services"),
     "caddy": ("caddyserver", "caddy"),
     "tomcat": ("apache", "tomcat"),
     "apache tomcat": ("apache", "tomcat"),
+    "apache tomcat httpd": ("apache", "tomcat"),
+    # These report the version of the connector (always 1.1), not of Tomcat.
+    "apache tomcat/coyote jsp engine": ("apache", "coyote_http_connector"),
+    "apache-coyote": ("apache", "coyote_http_connector"),
     "openssh": ("openbsd", "openssh"),
     "dropbear": ("dropbear_ssh_project", "dropbear_ssh"),
+    "dropbear sshd": ("dropbear_ssh_project", "dropbear_ssh"),
     "mysql": ("oracle", "mysql"),
     "mariadb": ("mariadb", "mariadb"),
     "postgresql": ("postgresql", "postgresql"),
+    "postgresql db": ("postgresql", "postgresql"),
     "postgres": ("postgresql", "postgresql"),
     "redis": ("redis", "redis"),
+    "redis key-value store": ("redis", "redis"),
     "mongodb": ("mongodb", "mongodb"),
     "elasticsearch": ("elastic", "elasticsearch"),
+    "elasticsearch rest api": ("elastic", "elasticsearch"),
     "vsftpd": ("vsftpd_project", "vsftpd"),
     "proftpd": ("proftpd", "proftpd"),
     "bind": ("isc", "bind"),
     "isc bind": ("isc", "bind"),
     "haproxy": ("haproxy", "haproxy"),
+    "haproxy http proxy": ("haproxy", "haproxy"),
     "varnish": ("varnish-cache", "varnish_cache"),
     "wordpress": ("wordpress", "wordpress"),
     "drupal": ("drupal", "drupal"),
@@ -43,10 +59,21 @@ KNOWN_VENDORS: dict[str, tuple[str, str]] = {
     "gitlab": ("gitlab", "gitlab"),
     "openssl": ("openssl", "openssl"),
     "postfix": ("postfix", "postfix"),
+    "postfix smtpd": ("postfix", "postfix"),
     "exim": ("exim", "exim"),
+    "exim smtpd": ("exim", "exim"),
     "dovecot": ("dovecot", "dovecot"),
+    "dovecot imapd": ("dovecot", "dovecot"),
+    "dovecot pop3d": ("dovecot", "dovecot"),
+    "dovecot lmtpd": ("dovecot", "dovecot"),
+    "samba smbd": ("samba", "samba"),
     "fortios": ("fortinet", "fortios"),
     "rabbitmq": ("vmware", "rabbitmq"),
+}
+
+# Names that several products share, with the most likely one.
+AMBIGUOUS_NAMES: dict[str, tuple[str, str]] = {
+    "apache": ("apache", "http_server"),  # Tomcat and others also answer "Server: Apache"
 }
 
 
@@ -61,6 +88,10 @@ class CPECandidate:
     reasoning: str
     source_product: str
     source_version: str | None
+    source: str = "guess"
+    original: str = ""
+    reading: VersionReading = field(default_factory=lambda: read_version(None))
+    matchable: bool = False
 
 
 @dataclass(slots=True)
@@ -86,25 +117,24 @@ def _sanitize_cpe(value: str) -> str:
 
 
 def _normalize_version(raw: str | None) -> str:
-    """Normalize version string for CPE use."""
-    if not raw or not raw.strip():
-        return "*"
-    v = raw.strip()
-    if v.startswith(("v", "V")) and len(v) > 1 and v[1].isdigit():
-        v = v[1:]
-    v = re.sub(r"\s*\(.*?\)\s*", "", v)
-    v = re.sub(r"[-+~](ubuntu|debian|deb|dfsg|el|fc|alpine).*$", "", v, flags=re.IGNORECASE)
-    v = re.sub(r"[^0-9a-zA-Z._\-].*$", "", v)
-    return v.strip() or "*"
+    """The upstream version for a CPE name, or ``*`` if no single one is known."""
+
+    reading = read_version(raw)
+    return reading.text.lower() if reading.is_exact and reading.text else "*"
 
 
-def _build_cpe23(vendor: str, product: str, version: str) -> str:
-    return f"cpe:2.3:a:{vendor}:{product}:{version}:*:*:*:*:*:*:*"
-
-
-def _extract_cpe_field(cpe_str: str, index: int) -> str:
-    parts = cpe_str.split(":")
-    return parts[index] if index < len(parts) else "*"
+def _candidate(
+    identity: tuple[str, str], reading: VersionReading, confidence: float, source: str, original: str,
+    product: str | None, version: str | None, *, matchable: bool = True, note: str = "",
+) -> CPECandidate:
+    vendor, name = identity
+    text = reading.text.lower() if reading.is_exact and reading.text else "*"
+    return CPECandidate(
+        cpe23=CPE("a", vendor, name, text).to_cpe23(), vendor=vendor, product=name, version=text,
+        confidence=confidence, reasoning=note or f"{source}: '{original}' names {vendor}:{name}",
+        source_product=product or "", source_version=version,
+        source=source, original=original, reading=reading, matchable=matchable,
+    )
 
 
 def generate_cpe_candidates(
@@ -118,71 +148,64 @@ def generate_cpe_candidates(
 
     Strategy order:
     1. Scanner-provided CPEs (highest trust)
-    2. Curated vendor lookup table
-    3. Heuristic normalization (lowest confidence)
-    4. Banner extraction for supplementary products
+    2. Exact product names, also as ``name/version`` from a Server header
+    3. Exact ``name/version`` tokens in the banner
+    4. A guess from the product text, for display only
     """
     result = CPEGeneratorResult(raw_product=product, raw_version=version)
+    name, name_version, name_source = (product or "").strip(), version, "product name"
+    # Server headers carry the version in the product text: "nginx/1.24.0 (Ubuntu)".
+    header = None if version else re.fullmatch(r"([A-Za-z][A-Za-z0-9 ._-]*)/(\d\S*)((?:\s.*)?)", name)
+    if header:
+        name, name_source = header[1], "Server header"
+        comment = re.match(r"\s*\([^()]*\)", header[3])
+        name_version = header[2] + (comment[0] if comment else "")
+        banner = " ".join(part for part in (header[3], banner) if part)
+    key = " ".join(name.lower().split())
+    known = KNOWN_VENDORS.get(key)
+    if header and key == "apache":
+        known = ("apache", "http_server")  # "Apache/2.4.58" is written by httpd itself
+    # NGINX Plus is a separate product with its own release numbers.
+    plus = re.search(r"nginx-plus", f"{name_version} {banner}", re.IGNORECASE) is not None
 
-    # Strategy 1: Scanner-provided CPEs
-    if existing_cpes:
-        for cpe in existing_cpes:
-            cleaned = cpe.strip().lower()
-            if cleaned.startswith("cpe:"):
-                result.candidates.append(CPECandidate(
-                    cpe23=cleaned,
-                    vendor=_extract_cpe_field(cleaned, 3),
-                    product=_extract_cpe_field(cleaned, 4),
-                    version=_extract_cpe_field(cleaned, 5),
-                    confidence=0.90,
-                    reasoning="Scanner-provided CPE",
-                    source_product=product or "",
-                    source_version=version,
-                ))
+    def separate(identity: tuple[str, str]) -> tuple[str, str]:
+        return ("f5", "nginx_plus") if plus and identity == ("f5", "nginx") else identity
 
-    if not product:
-        return result
+    known = separate(known) if known else None
+    reading = read_version(name_version)
 
-    norm_product = product.strip().lower()
-    norm_version = _normalize_version(version)
+    found = [(raw, separate(cpe.identity), read_version(cpe.version_text))
+             for raw in existing_cpes or [] if (cpe := parse_cpe(raw)) and cpe.part == "a"]
+    for raw, identity, of_cpe in found:
+        # Prefer the service's own text: unlike the CPE it names the distribution.
+        chosen = reading if identity == known and reading.low else of_cpe
+        stated = {(r.low, r.high): r.raw for _, other, r in found if other == identity and r.low}
+        if identity == known and reading.low:
+            stated.setdefault((reading.low, reading.high), reading.raw)
+        if len(stated) > 1:
+            chosen = VersionReading(raw=chosen.raw, problem=f"versions disagree: {', '.join(sorted(stated.values()))}")
+        result.candidates.append(_candidate(identity, chosen, 0.90, "scanner CPE", raw, product, version))
 
-    # Strategy 2: Curated vendor lookup
-    if norm_product in KNOWN_VENDORS:
-        vendor, canonical = KNOWN_VENDORS[norm_product]
-        cpe23 = _build_cpe23(vendor, canonical, norm_version)
-        result.candidates.append(CPECandidate(
-            cpe23=cpe23, vendor=vendor, product=canonical,
-            version=norm_version, confidence=0.82,
-            reasoning=f"Curated lookup: {norm_product} → {vendor}:{canonical}",
-            source_product=product, source_version=version,
-        ))
-    else:
-        # Strategy 3: Heuristic
-        h_vendor = _sanitize_cpe(norm_product.split()[0])
-        h_product = _sanitize_cpe(norm_product)
-        cpe23 = _build_cpe23(h_vendor, h_product, norm_version)
-        result.candidates.append(CPECandidate(
-            cpe23=cpe23, vendor=h_vendor, product=h_product,
-            version=norm_version, confidence=0.45,
-            reasoning=f"Heuristic: {norm_product} → {h_vendor}:{h_product}",
-            source_product=product, source_version=version,
-        ))
+    if known:
+        if all((c.vendor, c.product) != known for c in result.candidates):
+            confidence = 0.75 if header else 0.82
+            result.candidates.append(_candidate(known, reading, confidence, name_source, product or "",
+                                                product, version))
+    elif key in AMBIGUOUS_NAMES:
+        result.candidates.append(_candidate(
+            AMBIGUOUS_NAMES[key], reading, 0.40, "ambiguous name", product or "", product, version, matchable=False,
+            note=f"'{name}' is used by several products; this is only the most likely one"))
+    elif key:
+        guess = (_sanitize_cpe(key.split()[0]), _sanitize_cpe(key))
+        result.candidates.append(_candidate(
+            guess, reading, 0.45, "guess", product or "", product, version, matchable=False,
+            note=f"Guessed from the unknown product name '{name}'"))
 
-    # Strategy 4: Banner extraction
-    if banner:
-        for match in re.finditer(r"([A-Za-z][\w.-]+)[/\s]+(\d[\w.]*)", banner):
-            hint = match.group(1).strip().lower()
-            ver = _normalize_version(match.group(2))
-            if product and hint == product.strip().lower():
-                continue
-            if hint in KNOWN_VENDORS:
-                v, c = KNOWN_VENDORS[hint]
-                result.candidates.append(CPECandidate(
-                    cpe23=_build_cpe23(v, c, ver), vendor=v, product=c,
-                    version=ver, confidence=0.55,
-                    reasoning=f"Banner: '{match.group(0)}' → {v}:{c}",
-                    source_product=product or "", source_version=version,
-                ))
+    for match in re.finditer(r"(?<![\w/.-])([A-Za-z][\w.-]*)/(\d[^\s;,|()]*)", banner or ""):
+        hint = KNOWN_VENDORS.get(match[1].lower())
+        if key and hint and all((c.vendor, c.product) != hint for c in result.candidates):
+            result.candidates.append(_candidate(
+                hint, read_version(match[2]), 0.55, "service banner", match[0], product, version))
 
     # Deduplicate keeping highest confidence
     seen: dict[str, CPECandidate] = {}

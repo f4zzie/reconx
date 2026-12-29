@@ -56,10 +56,10 @@ class TestMeasurement:
     def test_title_search_is_linear_on_hostile_input(self) -> None:
         import time
 
-        start = time.monotonic()
+        start = time.process_time()
         for body in (b"<title>" * 140_000, b"<" * 1_000_000, b"<a" * 500_000):
             build_fingerprint(status_code=200, url="http://h/", body=body)
-        assert time.monotonic() - start < 3
+        assert time.process_time() - start < 3
 
 
 class TestStatusComparison:

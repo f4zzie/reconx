@@ -65,6 +65,16 @@ class Evidence:
             "fingerprint": self.fingerprint,
         }
 
+    @property
+    def is_direct(self) -> bool:
+        """Whether this item observed the flaw itself, not just a sign of it.
+
+        A check that does so sets ``metadata={"verification": "direct"}``. None of
+        the current adapters has such a check, so none may set it.
+        """
+
+        return self.metadata.get("verification") == "direct"
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Evidence":
         """Deserialize an Evidence object from plain data."""
@@ -137,6 +147,18 @@ class EvidenceBag:
         """Construct an EvidenceBag from serialized evidence entries."""
 
         return cls([Evidence.from_dict(value) for value in values])
+
+    def provenance(self) -> list[dict[str, Any]]:
+        """Short references to these items, for evidence that is derived from them.
+
+        The full records stay on the asset that holds this bag; the fingerprint
+        finds them there.
+        """
+
+        return [
+            {"source": item.source, "fingerprint": item.fingerprint, "confidence": item.confidence, "note": item.note}
+            for item in sorted(self.items, key=lambda v: v.fingerprint)
+        ]
 
     def source_count(self) -> int:
         """Return number of unique evidence sources represented."""

@@ -1,0 +1,297 @@
+{
+  "schema_version": 2,
+  "source": "NVD (nvd.nist.gov), version ranges checked against the vendor advisories in 'references'",
+  "retrieved": "2026-12-28",
+  "records": [
+    {
+      "cve_id": "CVE-2022-3602",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+        "source": "nvd@nist.gov"
+      },
+      "component": "library",
+      "description": "OpenSSL X.509 name constraint checking has a 4-byte stack buffer overflow that can crash the application and may allow code execution.",
+      "conditions": "A server is only exposed if it requests client certificates; the overflow also needs a CA-signed malicious certificate or an application that continues after a failed chain check.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2022-3602",
+        "https://openssl-library.org/news/vulnerabilities/"
+      ],
+      "affected": [
+        {
+          "vendor": "openssl",
+          "product": "openssl",
+          "ranges": [
+            {
+              "version_start_including": "3.0.0",
+              "version_end_excluding": "3.0.7"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2023-44487",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+        "source": "nvd@nist.gov"
+      },
+      "description": "HTTP/2 Rapid Reset: request cancellation can reset many streams quickly, causing denial of service through server resource consumption.",
+      "conditions": "Only applies when HTTP/2 is enabled on the server.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-44487",
+        "https://my.f5.com/manage/s/article/K000137106",
+        "https://tomcat.apache.org/security-8.html",
+        "https://tomcat.apache.org/security-9.html",
+        "https://tomcat.apache.org/security-10.html"
+      ],
+      "affected": [
+        {
+          "vendor": "f5",
+          "product": "nginx",
+          "ranges": [
+            {
+              "version_start_including": "1.9.5",
+              "version_end_including": "1.25.2"
+            }
+          ]
+        },
+        {
+          "vendor": "apache",
+          "product": "tomcat",
+          "ranges": [
+            {
+              "version_start_including": "8.5.0",
+              "version_end_including": "8.5.93"
+            },
+            {
+              "version_start_including": "9.0.0-M1",
+              "version_end_including": "9.0.80"
+            },
+            {
+              "version_start_including": "10.1.0-M1",
+              "version_end_including": "10.1.13"
+            },
+            {
+              "version_start_including": "11.0.0-M1",
+              "version_end_including": "11.0.0-M11"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2023-46589",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N",
+        "source": "nvd@nist.gov"
+      },
+      "description": "Apache Tomcat does not correctly parse HTTP trailer headers. A trailer header over the size limit can make Tomcat treat one request as several, allowing request smuggling.",
+      "conditions": "Request smuggling requires Tomcat to be behind a reverse proxy.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-46589",
+        "https://tomcat.apache.org/security-8.html",
+        "https://tomcat.apache.org/security-9.html",
+        "https://tomcat.apache.org/security-10.html"
+      ],
+      "affected": [
+        {
+          "vendor": "apache",
+          "product": "tomcat",
+          "ranges": [
+            {
+              "version_start_including": "8.5.0",
+              "version_end_excluding": "8.5.96"
+            },
+            {
+              "version_start_including": "9.0.0-M1",
+              "version_end_excluding": "9.0.83"
+            },
+            {
+              "version_start_including": "10.1.0-M1",
+              "version_end_excluding": "10.1.16"
+            },
+            {
+              "version_start_including": "11.0.0-M1",
+              "version_end_excluding": "11.0.0-M11"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2023-48795",
+      "severity": "medium",
+      "cvss": {
+        "score": 5.9,
+        "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N",
+        "source": "nvd@nist.gov"
+      },
+      "description": "Terrapin: the SSH transport protocol with certain OpenSSH extensions lets an on-path attacker remove packets from the start of the secure channel, disabling some security features.",
+      "conditions": "Requires an on-path attacker and ChaCha20-Poly1305 or CBC with Encrypt-then-MAC to be negotiated.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-48795",
+        "https://www.openssh.com/security.html",
+        "https://www.openssh.com/txt/release-9.6"
+      ],
+      "affected": [
+        {
+          "vendor": "openbsd",
+          "product": "openssh",
+          "ranges": [
+            {
+              "version_end_excluding": "9.6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2023-51385",
+      "severity": "medium",
+      "cvss": {
+        "score": 6.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+        "source": "nvd@nist.gov"
+      },
+      "component": "client",
+      "description": "The OpenSSH client ssh(1) allows OS command injection when a user or host name with shell metacharacters is referenced by an expansion token.",
+      "conditions": "Affects the ssh client, not the sshd service that was scanned.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-51385",
+        "https://www.openssh.com/security.html",
+        "https://www.openssh.com/txt/release-9.6"
+      ],
+      "affected": [
+        {
+          "vendor": "openbsd",
+          "product": "openssh",
+          "ranges": [
+            {
+              "version_end_excluding": "9.6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2023-5868",
+      "severity": "medium",
+      "cvss": {
+        "score": 4.3,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+        "source": "nvd@nist.gov"
+      },
+      "description": "PostgreSQL aggregate function calls with arguments of type 'unknown' can disclose bytes of server memory.",
+      "conditions": "Requires an authenticated database user.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-5868",
+        "https://www.postgresql.org/support/security/CVE-2023-5868/"
+      ],
+      "affected": [
+        {
+          "vendor": "postgresql",
+          "product": "postgresql",
+          "ranges": [
+            {
+              "version_start_including": "11.0",
+              "version_end_excluding": "11.22"
+            },
+            {
+              "version_start_including": "12.0",
+              "version_end_excluding": "12.17"
+            },
+            {
+              "version_start_including": "13.0",
+              "version_end_excluding": "13.13"
+            },
+            {
+              "version_start_including": "14.0",
+              "version_end_excluding": "14.10"
+            },
+            {
+              "version_start_including": "15.0",
+              "version_end_excluding": "15.5"
+            },
+            {
+              "version": "16.0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2024-23672",
+      "severity": "medium",
+      "cvss": {
+        "score": 6.3,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:L",
+        "source": "CISA-ADP"
+      },
+      "description": "Incomplete cleanup in Apache Tomcat lets WebSocket clients keep connections open, causing denial of service through increased resource consumption.",
+      "conditions": "Requires an application that uses WebSocket.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2024-23672",
+        "https://tomcat.apache.org/security-8.html",
+        "https://tomcat.apache.org/security-9.html",
+        "https://tomcat.apache.org/security-10.html"
+      ],
+      "affected": [
+        {
+          "vendor": "apache",
+          "product": "tomcat",
+          "ranges": [
+            {
+              "version_start_including": "8.5.0",
+              "version_end_excluding": "8.5.99"
+            },
+            {
+              "version_start_including": "9.0.0-M1",
+              "version_end_excluding": "9.0.86"
+            },
+            {
+              "version_start_including": "10.1.0-M1",
+              "version_end_excluding": "10.1.19"
+            },
+            {
+              "version_start_including": "11.0.0-M1",
+              "version_end_excluding": "11.0.0-M17"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cve_id": "CVE-2024-24989",
+      "severity": "high",
+      "cvss": {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+        "source": "nvd@nist.gov"
+      },
+      "description": "A NULL pointer dereference in the nginx HTTP/3 QUIC module lets undisclosed requests terminate worker processes.",
+      "conditions": "Requires the experimental HTTP/3 QUIC module, which is not enabled by default.",
+      "references": [
+        "https://nvd.nist.gov/vuln/detail/CVE-2024-24989",
+        "https://nginx.org/en/security_advisories.html",
+        "https://my.f5.com/manage/s/article/K000138444"
+      ],
+      "affected": [
+        {
+          "vendor": "f5",
+          "product": "nginx",
+          "ranges": [
+            {
+              "version": "1.25.3"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -61,7 +61,7 @@ reconx target.htb
 3. **Phase 2: HTTP Probe** — httpx against discovered web ports, tech stack detection
 4. **Phase 3: Dir Enum** — ffuf with seclists against each web port (skipped with `--no-ffuf`)
 5. **Phase 4: Optional web checks** — Nikto and WPScan remain conditional.
-6. **Phase 5: Analysis** — correlates everything into an asset graph, enriches with CVE data, scores findings
+6. **Phase 5: Analysis** — correlates everything into an asset graph, looks up CVE candidates for the reported versions, and labels every finding by what it claims
 7. **Reports** — Rich TUI with severity-colored findings, saves full results to workspace
 
 ## Scope
@@ -119,12 +119,16 @@ reconx/
 │   ├── assets.py            # Typed asset graph (Host/Port/Service/Endpoint/Finding)
 │   ├── evidence.py          # Provenance tracking
 │   ├── dedup.py             # Identity-based deduplication
-│   ├── correlation.py       # CVE matching + endpoint pattern detection
+│   ├── correlation.py       # CVE lookup + assessment of sensitive paths
 │   ├── orchestrator.py      # Ingestion pipeline
 │   └── storage.py           # SQLite persistence
 ├── enrichment/              # CVE intelligence
-│   ├── cpe_generator.py     # CPE 2.3 candidate generation
+│   ├── cpe.py               # CPE 2.2 and 2.3 parsing
+│   ├── cpe_generator.py     # Product identification from scanner output
+│   ├── versions.py          # Version parsing and affected ranges
+│   ├── dataset.py           # Dataset loading and validation
 │   └── cve_enrichment.py    # CVE enrichment pipeline
+├── data/cve_dataset.json    # Bundled CVE records
 ├── adapters/                # Scanner output parsers
 │   ├── ffuf_adapter.py      # FFUF result ingestion with response classification
 │   ├── http_adapter.py      # HTTP probe output parsing
@@ -201,6 +205,47 @@ them during the scan (limits: about 1 MB per file, 64 MB in total).
   directory in the workspace. Any other end of a scan removes it.
 - **Imported FFUF files** have no baseline or bodies, so 2xx and 3xx results are
   inconclusive.
+
+## Findings
+
+Every finding says what it claims (`status`) apart from how certain it is
+(`confidence`, and the tier derived from it):
+
+| Status | Meaning |
+|---|---|
+| Confirmed | A check observed the flaw itself. **No current ReconX module does this**, so scans report none |
+| Potential exposure | A sensitive path answered with content, for example `/.env` with HTTP 200. The content was not checked |
+| Unverified intelligence | Inferred from a version or a path name, or from responses that disagree |
+| Observation | A fact without a security claim: a discovered page, a login page, an HTTP 401/403 |
+
+- 404, 410, other 4xx and 5xx answers, and empty files, produce no finding.
+- A finding is never more certain than the endpoint or service it is about.
+- Findings are computed from the final asset graph. Repeating the analysis gives
+  the same result, and findings that the evidence no longer supports are removed
+  from the database.
+- `vulnerable_to` relations exist only for confirmed findings. All findings are
+  linked to their asset with `observed_on`.
+
+### CVE candidates
+
+ReconX compares the reported version with the affected ranges of a small dataset
+that ships with the package (8 CVEs for nginx, Apache Tomcat, OpenSSH, OpenSSL
+and PostgreSQL; taken from the NVD and checked against vendor advisories on
+2026-12-28). **It is not a vulnerability scanner**: no result only means that
+none of these CVEs matched.
+
+- Products are matched by exact vendor and product, from the scanner's CPE or a
+  table of known names. Ambiguous names such as a bare `Apache` are not looked up.
+- Unclear versions (`9.6.0 or later`, `4.X`) are not compared. The reason is
+  stored on the service as `cve_enrichment`.
+- Packages from Ubuntu, Debian, Red Hat and others get fixes without a new
+  upstream version. Such matches have half the confidence; check the package version.
+- The evidence holds the original scanner text, the matched version and range, the
+  conditions of the CVE, and the source and checksum of the dataset.
+
+Set `correlation.cve_dataset_path` (or `RECONX_CORRELATION__CVE_DATASET_PATH`) to
+use your own file in the format of `samples/cve_dataset.json`. A missing or invalid
+file is reported as a warning, and the scan continues without CVE candidates.
 
 ## Output Formats
 

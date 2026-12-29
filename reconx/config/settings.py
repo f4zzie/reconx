@@ -48,7 +48,7 @@ class StorageSettings:
 class CorrelationSettings:
     """Correlation and enrichment tuning values."""
 
-    cve_dataset_path: str = "./samples/cve_dataset.json"
+    cve_dataset_path: str = ""  # empty: the dataset shipped with ReconX
     probable_confidence_threshold: float = 0.60
     validated_confidence_threshold: float = 0.85
     validated_min_sources: int = 2

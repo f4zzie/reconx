@@ -279,6 +279,6 @@ def test_pattern_finding_is_not_more_certain_than_an_unverified_endpoint() -> No
     findings = CorrelationEngine().analyze_endpoint(unsure)
     assert findings and all(f.confidence == 0.5 and f.tier == "raw" for f in findings)
     assert all(e.confidence == 0.5 for f in findings for e in f.evidence.items)
-    # Endpoints reported by other tools are scored as before.
-    known = Endpoint(host_id="h", url="http://h/admin", confidence=0.66)
-    assert {f.confidence for f in CorrelationEngine().analyze_endpoint(known)} == {0.72}
+    # The same holds for endpoints reported by other tools.
+    known = Endpoint(host_id="h", url="http://h/admin", confidence=0.66, status_code=200)
+    assert {f.confidence for f in CorrelationEngine().analyze_endpoint(known)} == {0.66}
