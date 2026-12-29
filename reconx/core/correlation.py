@@ -165,7 +165,7 @@ class CorrelationEngine:
                     "url": endpoint.url,
                     "pattern": pattern,
                     "status_codes": statuses,
-                    "content_type": endpoint.metadata.get("content_type"),
+                    "content_type": _content_types(endpoint) or None,
                     "content_length": _length(endpoint),
                     "ffuf_classification": endpoint.metadata.get("ffuf_classification"),
                     "observed_by": endpoint.evidence.provenance(),
@@ -235,8 +235,18 @@ class CorrelationEngine:
 
 
 def _length(endpoint: Endpoint) -> int | None:
-    value = endpoint.metadata.get("content_length", endpoint.metadata.get("length"))
-    return value if isinstance(value, int) else None
+    """The largest size any tool reported; one empty answer does not outweigh a full one."""
+
+    sizes = [endpoint.metadata.get(key) for key in ("content_length", "length")]
+    return max((size for size in sizes if isinstance(size, int)), default=None)
+
+
+def _content_types(endpoint: Endpoint) -> str:
+    """Every content type reported for this URL, by any tool."""
+
+    raws = [item.raw for item in endpoint.evidence.items if isinstance(item.raw, dict)]
+    found = {str(raw.get(key) or "") for raw in [endpoint.metadata, *raws] for key in ("content_type", "content-type")}
+    return ", ".join(sorted(found - {""}))
 
 
 def _observed_statuses(endpoint: Endpoint) -> list[int]:
@@ -281,7 +291,7 @@ def _assess(kind: str, endpoint: Endpoint, statuses: list[int]) -> Assessment | 
     if _length(endpoint) == 0:
         return None
     if _NEVER_HTML.search(endpoint.path or ""):
-        content_type = str(endpoint.metadata.get("content_type") or "").lower()
+        content_type = _content_types(endpoint).lower()
         if "html" in content_type:
             return Assessment(label, UNVERIFIED_INTELLIGENCE, "low", 0.40,
                               f"{seen}, but as an HTML page, which is not what this file contains")

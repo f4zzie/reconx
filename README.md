@@ -117,6 +117,8 @@ reconx/
 ├── core/                    # Analysis engine
 │   ├── scope.py             # Default-deny scope policy
 │   ├── assets.py            # Typed asset graph (Host/Port/Service/Endpoint/Finding)
+│   ├── service_identity.py  # What nmap's port entries say: web, TLS, RPC, guess or answer
+│   ├── reconcile.py         # Joins runs, names and addresses; upgrades old databases
 │   ├── evidence.py          # Provenance tracking
 │   ├── dedup.py             # Identity-based deduplication
 │   ├── correlation.py       # CVE lookup + assessment of sensitive paths
@@ -247,6 +249,36 @@ Set `correlation.cve_dataset_path` (or `RECONX_CORRELATION__CVE_DATASET_PATH`) t
 use your own file in the format of `samples/cve_dataset.json`. A missing or invalid
 file is reported as a warning, and the scan continues without CVE candidates.
 
+## Asset Graph
+
+Observations of nmap, httpx, ffuf, whatweb and wafw00f are merged when they have the
+same identity, never because names or banners look alike:
+
+| Asset | Identity |
+|---|---|
+| Host | Its address, or its name. The two are separate hosts, joined by `resolves_to` |
+| Port | Host, protocol (TCP or UDP) and number |
+| Service | Host and port. The name, product and version can differ between tools |
+| Endpoint | The URL, with scheme, name, port, path and query |
+
+- Virtual hosts on one address and port stay separate, each with its own endpoints.
+- `resolves_to` needs DNS, a `--scope NAME=IP` entry, or a tool that reports where it
+  connected. A name from reverse DNS is only listed as an alias of the address.
+- A service known by name joins its address only if the name resolves to exactly one.
+- Each tool's own answer is kept under `observations` of the service. Differing
+  products or versions are listed as `conflicts` in its metadata, and CVE candidates
+  are not reported for versions that contradict each other.
+- A service is taken for a website because of what nmap or a probe saw. The port number
+  decides only if nmap could not identify the service.
+
+| Relation | From → to |
+|---|---|
+| `resolves_to` | Name → address |
+| `exposes` | Host → open port, or host → endpoint |
+| `runs` | Port → service |
+| `contains` | Service → endpoint that it answered for |
+| `observed_on`, `vulnerable_to` | Finding → asset, see above |
+
 ## Output Formats
 
 - **JSON analysis** — `analysis.json` in the workspace directory, produced by the
@@ -261,7 +293,9 @@ file is reported as a warning, and the scan continues without CVE candidates.
 Every discovered asset carries evidence metadata tracing back to its source
 file and tool. FFUF records retain the raw ffuf output on the `Endpoint`
 evidence for debugging. The asset graph is persisted to SQLite for later
-investigation and correlation.
+investigation and correlation. Ingesting more files into the same database adds to
+the graph: a new scan replaces the same tool's old answer and keeps those of others.
+A database of an older version is converted once, and a copy is kept beside it.
 
 ## Testing
 

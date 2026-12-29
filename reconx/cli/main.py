@@ -191,6 +191,8 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         extra_context_metadata: dict[str, Any] = {}
         if recon_result.host_names:
             extra_context_metadata["host_names"] = recon_result.host_names
+        if recon_result.request_origins:
+            extra_context_metadata["request_origins"] = recon_result.request_origins
         if recon_result.ffuf_baselines:
             extra_context_metadata["ffuf_baselines"] = {
                 path: baseline.to_dict()

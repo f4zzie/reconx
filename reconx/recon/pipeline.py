@@ -39,13 +39,15 @@ from reconx.core.ffuf_classification import (
     fingerprint_from_record,
     merge_baselines,
 )
-from reconx.core.scope import Origin, ScopeDecision, ScopeEntry, ScopePolicy
+from reconx.core.scope import NAME_BY_PTR, Origin, ScopeDecision, ScopeEntry, ScopePolicy
+from reconx.core.service_identity import COMMON_TLS_PORTS, read_port
 from reconx.recon.pinned_http import can_connect, fetch
 from reconx.recon.target import Target
 from reconx.runners.base import RunResult
 from reconx.runners.body_capture import capture_bodies
 from reconx.runners.deps import check_tool
 from reconx.runners.ffuf_runner import USER_AGENT, FfufRunner
+from reconx.utils.normalization import format_url
 from reconx.utils.terminal import clean, escape, show
 
 logger = logging.getLogger(__name__)
@@ -58,7 +60,8 @@ try:
 except ImportError:
     HAS_RICH = False
 
-SSL_PORTS = {443, 8443, 993, 995, 465}
+# Ports taken for TLS when nmap could not tell.
+SSL_PORTS = set(COMMON_TLS_PORTS)
 SMB_PORTS = {139, 445}
 
 BASELINE_PROBES = 6
@@ -112,7 +115,10 @@ class ReconResult:
     # Every destination considered, with the reason it was allowed or refused.
     scope_decisions: list[ScopeDecision] = field(default_factory=list)
     # Names known for scanned addresses; nmap runs without DNS, so its XML has none.
-    host_names: dict[str, list[str]] = field(default_factory=dict)
+    # Each name comes with the basis it was assigned on, see reconx.core.scope.
+    host_names: dict[str, dict[str, str]] = field(default_factory=dict)
+    # What was asked for, by output file, where the tool only reports the address.
+    request_origins: dict[str, str] = field(default_factory=dict)
     cancelled: bool = False
     # Tool failures as "tool: reason", in the order they happened.
     failures: list[str] = field(default_factory=list)
@@ -148,6 +154,8 @@ class ReconPipeline:
         # random nonexistent paths so soft-404 / wildcard classification is
         # origin- (and virtual-host-) specific.
         self.ffuf_baselines: dict[str, BaselineProfile] = {}
+        # Whether each web port speaks TLS, as far as nmap showed it.
+        self._tls: dict[int, bool] = {}
 
     def run(self) -> ReconResult:
         r = ReconResult(target=self.target, workspace=self.workspace, ffuf_baselines=self.ffuf_baselines)
@@ -213,7 +221,7 @@ class ReconPipeline:
         address = self.scope.primary_address
         for name, source in self._observed_in.items():
             if address and source == "PTR record":
-                r.host_names.setdefault(address, []).append(name)
+                r.host_names.setdefault(address, {}).setdefault(name, NAME_BY_PTR)
         (self.workspace / "scope.json").write_text(
             json.dumps({"target": self.target.value, "decisions": [d.to_dict() for d in r.scope_decisions]}, indent=2),
             encoding="utf-8",
@@ -226,10 +234,13 @@ class ReconPipeline:
     def _timeout(self, default: float) -> float:
         return self.tool_timeout or default
 
+    def _scheme(self, port: int) -> str:
+        return "https" if self._tls.get(port, port in SSL_PORTS) else "http"
+
     def _origins(self, port: int) -> list[Origin]:
         """Authorised origins on a port: the target, then each ``--scope`` host."""
 
-        scheme = "https" if port in SSL_PORTS else "http"
+        scheme = self._scheme(port)
         hosts = [self.scope.target_host, *self.scope.extra_hosts]
         return [origin for host in hosts if (origin := self.scope.origin(host, port, scheme)) is not None]
 
@@ -327,7 +338,7 @@ class ReconPipeline:
         # Vhost discovery only varies the Host header; every request goes to the
         # pinned address of an authorised domain.
         port = 80 if 80 in r.web_ports or not r.web_ports else r.web_ports[0]
-        scheme = "https" if port in SSL_PORTS else "http"
+        scheme = self._scheme(port)
         known = set(r.subdomains)
 
         for domain in r.discovered_domains:
@@ -387,6 +398,8 @@ class ReconPipeline:
                                   host_header=host_header)
             if run.output_path:
                 r.output_files.append(run.output_path)
+                if origin.is_virtual_host:
+                    r.request_origins[str(run.output_path)] = origin.url
                 r.has_waf, r.waf_name = self._parse_waf(run.output_path)
             if r.has_waf:
                 message = f"[red]WAF: {escape(str(r.waf_name))}[/]"
@@ -417,7 +430,8 @@ class ReconPipeline:
         runner = HttpxRunner(self.workspace)
         if runner.available:
             self._header("HTTPX", "HTTP Probing")
-            stdin_data = runner.get_stdin_urls(self.target.value, r.web_ports)
+            stdin_data = runner.get_stdin_urls(
+                self.target.value, r.web_ports, {port: self._scheme(port) for port in r.web_ports})
 
             def httpx_filt(line):
                 if not line.strip():
@@ -592,13 +606,17 @@ class ReconPipeline:
                 if state is None or state.get("state") != "open":
                     continue
                 pid = int(p.get("portid", 0))
-                svc = (p.find("service").get("name", "") if p.find("service") is not None else "")
                 ports["all"].append(pid)
-                if any(k in svc.lower() for k in ("http", "https", "www")) or pid in (80,443,8080,8443,8000,8888,3000,5000,9090):
+                if p.get("protocol", "tcp") != "tcp":
+                    continue  # the tools below speak TCP; UDP 443 is another service
+                service = read_port(p)
+                tls = service.uses_tls(pid, SSL_PORTS)
+                if service.is_web(pid):
                     ports["web"].append(pid)
-                if pid in SSL_PORTS or "ssl" in svc or "https" in svc:
+                    self._tls[pid] = tls
+                if tls:
                     ports["ssl"].append(pid)
-                if pid in SMB_PORTS or "smb" in svc or "microsoft-ds" in svc:
+                if pid in SMB_PORTS or "smb" in service.name or "microsoft-ds" in service.name:
                     ports["smb"].append(pid)
         except Exception as e:
             logger.warning("Nmap parse: %s", e)
@@ -653,11 +671,7 @@ class ReconPipeline:
         return results
 
     def _ports_to_urls(self, target: str, ports: list[int]) -> list[str]:
-        urls = []
-        for p in ports:
-            s = "https" if p in SSL_PORTS else "http"
-            urls.append(f"{s}://{target}" if p in (80,443) else f"{s}://{target}:{p}")
-        return urls
+        return [format_url(self._scheme(p), target, p) for p in ports]
 
     def _parse_waf(self, path: Path) -> tuple[bool, str | None]:
         try:

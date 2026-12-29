@@ -41,6 +41,12 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 Resolver = Callable[[str], list[str]]
 
+# How a name came to belong to an address.
+NAME_BY_DNS = "dns"  # resolved by this machine (hosts file or DNS)
+NAME_BY_OPERATOR = "operator"  # stated with --scope HOST=IP
+NAME_ASSUMED = "assumed"  # does not resolve; tried at the target's address
+NAME_BY_PTR = "ptr"  # reverse DNS, which the owner of the address can set to anything
+
 _LABEL = re.compile(r"^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -206,6 +212,7 @@ class ScopePolicy:
         self._addresses: set[IPAddress] = set()
         self._networks: list[IPNetwork] = []
         self._pins: dict[str, IPAddress] = {}
+        self._basis: dict[str, str] = {}
         self._refused: dict[str, str] = {}
         self._extra_hosts: list[str] = []
         self._primary: IPAddress | None = None
@@ -218,6 +225,7 @@ class ScopePolicy:
                 self._addresses.add(entry.address)
             elif entry.address is not None and entry.host is not None:
                 self._pins[entry.host] = entry.address
+                self._basis[entry.host] = NAME_BY_OPERATOR
 
         self.target_host = self._authorise_target(target, resolver)
 
@@ -260,6 +268,7 @@ class ScopePolicy:
         resolved.sort(key=lambda ip: ip.version)
         if resolved:
             self._primary = self._pins[name] = resolved[0]
+            self._basis[name] = NAME_BY_DNS
             self._addresses.update(resolved)
         else:
             self._refused[name] = (
@@ -274,6 +283,7 @@ class ScopePolicy:
         usable = [ip for ip in resolved if self._address_authorised(ip)]
         if usable:
             self._pins[name] = self._primary if self._primary in usable and self._primary else usable[0]
+            self._basis[name] = NAME_BY_DNS
         elif resolved:
             found = ", ".join(map(str, resolved))
             self._refused[name] = (
@@ -282,6 +292,7 @@ class ScopePolicy:
             )
         elif self._primary is not None:
             self._pins[name] = self._primary
+            self._basis[name] = NAME_ASSUMED
         else:
             self._refused[name] = f"{name} does not resolve; use --scope {name}=IP"
 
@@ -305,12 +316,12 @@ class ScopePolicy:
 
         return sorted({str(ip) for ip in self._addresses} | {str(ip) for ip in self._pins.values()})
 
-    def names_by_address(self) -> dict[str, list[str]]:
-        """Authorised names grouped by the address they are pinned to."""
+    def names_by_address(self) -> dict[str, dict[str, str]]:
+        """Authorised names by the address they are pinned to, each with its basis."""
 
-        grouped: dict[str, list[str]] = {}
+        grouped: dict[str, dict[str, str]] = {}
         for name, address in self._pins.items():
-            grouped.setdefault(str(address), []).append(name)
+            grouped.setdefault(str(address), {})[name] = self._basis[name]
         return grouped
 
     def _address_authorised(self, address: IPAddress) -> bool:

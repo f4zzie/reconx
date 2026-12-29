@@ -13,13 +13,14 @@ from reconx.adapters.ffuf_adapter import FfufAdapter
 from reconx.adapters.http_adapter import HttpAdapter
 from reconx.adapters.nmap_adapter import NmapAdapter
 from reconx.enrichment.cve_enrichment import EVIDENCE_SOURCE as CVE_SOURCE
-from reconx.enrichment.cve_enrichment import CVEEnrichmentPipeline
+from reconx.enrichment.cve_enrichment import CVEEnrichmentPipeline, conflicts
 from reconx.config.settings import Settings
 from reconx.core.assets import CONFIRMED, FINDING_STATUS_ORDER, BaseAsset, Endpoint, Finding, Host, Port, Service
 from reconx.core.correlation import ENDPOINT_PATTERN_SOURCE, CorrelationEngine, CVEProvider
 from reconx.core.dedup import DedupEngine
 from reconx.core.event_bus import Event, EventBus
 from reconx.core.evidence import EvidenceBag
+from reconx.core.reconcile import carry_over, contradiction, rekey, single_addresses
 from reconx.core.relations import Relation
 from reconx.core.scheduler import ScheduledTask, Scheduler, SchedulerResult, TaskStatusEvent
 from reconx.core.storage import RunRecord, Storage
@@ -136,6 +137,11 @@ class Orchestrator:
         self._active_context: AdapterContext | None = None
         self._subscription_tokens: list[str] = []
         self._asset_trigger_seen: set[tuple[str, str]] = set()
+        # What earlier runs stored about the assets and relations of this run.
+        self._earlier: dict[str, BaseAsset | Relation] = {}
+        # IDs merged since they were last stored. Every endpoint adds evidence to
+        # its host and service, so storing these each time is quadratic.
+        self._unsaved: set[str] = set()
 
     async def ingest(
         self,
@@ -153,6 +159,8 @@ class Orchestrator:
 
         profile = get_profile(profile_name)
         self._active_profile = profile
+        if backup := self.storage.upgrade_identities():
+            logger.warning("Upgraded the database; the previous version is kept as %s", backup)
 
         plan = self.planner.build_plan([Path(item) for item in inputs], profile)
         run = self.storage.create_run(
@@ -223,6 +231,9 @@ class Orchestrator:
             )
             raise
         finally:
+            # Nothing left to do after a complete run; also covers Ctrl-C.
+            self._save_merged()
+            self._add_earlier_evidence()
             if console_renderer is not None:
                 console_renderer.stop()
             if console_task is not None:
@@ -361,17 +372,22 @@ class Orchestrator:
         if self._active_run_id is None:
             return
 
+        # Derived findings follow from the assets alone, whatever was stored.
+        if event.metadata.get("source") != "correlation":
+            self._remember_earlier(payload)
         merged_asset, merge = self.dedup.ingest_asset(payload)
         if isinstance(merged_asset, Finding):
             merged_asset.tier = self.correlation_engine.classify_finding_tier(merged_asset)
-        if merge.is_new or merge.changed:
+        if merge.is_new:
             self.storage.upsert_asset(merged_asset, run_id=self._active_run_id)
+        elif merge.changed:
+            self._unsaved.add(merged_asset.id)
 
         if self.settings.storage.persist_event_log:
             self.storage.persist_event(
                 event_id=event.id,
                 topic=event.topic,
-                payload=merged_asset.to_dict(),
+                payload=payload.to_dict(),  # what this event reported, not the sum so far
                 metadata=event.metadata,
                 run_id=self._active_run_id,
                 timestamp=event.timestamp,
@@ -388,15 +404,18 @@ class Orchestrator:
         if self._active_run_id is None:
             return
 
+        self._remember_earlier(payload)
         relation, merge = self.dedup.ingest_relation(payload)
-        if merge.is_new or merge.changed:
+        if merge.is_new:
             self.storage.upsert_relation(relation, run_id=self._active_run_id)
+        elif merge.changed:
+            self._unsaved.add(relation.id)
 
         if self.settings.storage.persist_event_log:
             self.storage.persist_event(
                 event_id=event.id,
                 topic=event.topic,
-                payload=relation.to_dict(),
+                payload=payload.to_dict(),
                 metadata=event.metadata,
                 run_id=self._active_run_id,
                 timestamp=event.timestamp,
@@ -459,10 +478,22 @@ class Orchestrator:
         if self._active_run_id is None or self._active_profile is None:
             return
 
+        self._save_merged()
+        self._join_names_to_addresses()
+        self._add_earlier_evidence()
+        self._join_stored_names()
+        self._drop_contradictions()
+
         assets = self.dedup.all_assets()
         hosts = [asset for asset in assets if isinstance(asset, Host)]
         services = [asset for asset in assets if isinstance(asset, Service)]
         endpoints = [asset for asset in assets if isinstance(asset, Endpoint)]
+
+        for service in services:
+            found = conflicts(service)
+            if found != service.metadata.get("conflicts", []):
+                service.metadata["conflicts"] = found
+                self.storage.upsert_asset(service, run_id=self._active_run_id)
 
         derived: list[Finding] = []
         evaluated: set[str] = set()  # evidence sources that were computed anew
@@ -492,27 +523,176 @@ class Orchestrator:
         """CVE candidates of all services, and a note on each service of what was compared."""
 
         names = {h.id: {h.value, h.ip, h.hostname, *h.aliases} - {None} for h in hosts}
-        on_ports: list[tuple[set[str | None], str]] = []
+        by_address = {h.id for h in hosts if h.kind == "ip"}
+        reported: list[tuple[set[str | None], int | None, str]] = []
         findings: list[Finding] = []
-        # Services with a port first: a Server header only repeats what they show.
-        for service in sorted(services, key=lambda item: (item.port_id is None, item.id)):
+        # Addresses first. A service known only by a name that an address also
+        # carries, for example in reverse DNS, is not proven to be the same one,
+        # but the CVEs of its Server header need not be listed twice.
+        for service in sorted(services, key=lambda item: (item.host_id not in by_address, item.id)):
+            port = self.dedup.get_asset(service.port_id or "")
+            number = port.number if isinstance(port, Port) else None
             for result in self.enrichment_pipeline.enrich_services([service]):
                 host = names.get(service.host_id, {service.host_id})
-                if service.port_id is None:
-                    known = {cve for other, cve in on_ports if other & host}
+                if service.host_id not in by_address:
+                    known = {cve for other, on, cve in reported if other & host and number in (on, None)}
                     repeated = {cve for f in result.findings for cve in f.cve_ids if cve in known}
                     result.findings = [f for f in result.findings if not repeated & set(f.cve_ids)]
                     if repeated:
                         result.enrichment_notes.append(
                             f"Already reported for a port of this host: {', '.join(sorted(repeated))}")
                 else:
-                    on_ports += [(host, cve) for f in result.findings for cve in f.cve_ids]
+                    reported += [(host, number, cve) for f in result.findings for cve in f.cve_ids]
                 findings += result.findings
                 notes = result.to_metadata()
                 if service.metadata.get("cve_enrichment") != notes:
                     service.metadata["cve_enrichment"] = notes
                     self.storage.upsert_asset(service, run_id=self._active_run_id)
         return findings
+
+    # ── Identity ────────────────────────────────────────────────────────
+
+    def _remember_earlier(self, item: BaseAsset | Relation) -> None:
+        """Keep what the database holds about an item before this run overwrites it."""
+
+        if item.id in self._earlier:
+            return
+        stored: BaseAsset | Relation | None
+        if isinstance(item, Relation):
+            stored = None if self.dedup.get_relation(item.id) else self.storage.get_relation(item.id)
+        else:
+            stored = None if self.dedup.get_asset(item.id) else self.storage.get_asset(item.id)
+        if stored is not None:
+            self._earlier[item.id] = stored
+
+    def _save_merged(self) -> None:
+        """Store what was merged since the last time."""
+
+        assets = [a for a in map(self.dedup.get_asset, sorted(self._unsaved)) if a is not None]
+        relations = [r for r in map(self.dedup.get_relation, sorted(self._unsaved)) if r is not None]
+        self._unsaved = set()
+        if assets:
+            self.storage.upsert_assets(assets, run_id=self._active_run_id)
+        if relations:
+            self.storage.upsert_relations(relations, run_id=self._active_run_id)
+
+    def _add_earlier_evidence(self) -> None:
+        """Put back what other tools found in earlier runs."""
+
+        for item_id, earlier in self._earlier.items():
+            if isinstance(earlier, Relation):
+                relation = self.dedup.get_relation(item_id)
+                if relation is not None:
+                    carry_over(relation, earlier)
+                    self.storage.upsert_relation(relation, run_id=self._active_run_id)
+            else:
+                asset = self.dedup.get_asset(item_id)
+                if asset is not None:
+                    carry_over(asset, earlier)
+                    self.storage.upsert_asset(asset, run_id=self._active_run_id)
+        self._earlier = {}
+
+    def _join_names_to_addresses(self) -> None:
+        """Move services known by name to the address the name resolves to.
+
+        A tool that was given a name may not say which address answered. If the
+        name resolves to exactly one, its port 443 is the address's port 443.
+        """
+
+        moves = single_addresses([*self.storage.load_relations(), *self.dedup.all_relations()])
+        self._move(self.dedup.all_assets(), self.dedup.all_relations(), moves, stored=False)
+
+    def _join_stored_names(self) -> None:
+        """The same for services of earlier runs whose name resolves only now."""
+
+        relations = self.storage.load_relations()
+        self._move(self.storage.load_assets(), relations, single_addresses(relations), stored=True)
+
+    def _move(
+        self, assets: list[BaseAsset], relations: list[Relation], moves: dict[str, str], *, stored: bool
+    ) -> None:
+        moving = {a.id for a in assets if isinstance(a, (Port, Service)) and a.host_id in moves}
+        if not moving:
+            return
+        affected = [
+            a for a in assets if a.id in moving
+            or getattr(a, "service_id", None) in moving or getattr(a, "target_asset_id", None) in moving
+        ]
+        names = {a.id: a.value for a in assets if isinstance(a, Host)}
+        origin = {a.id: names.get(a.host_id, a.host_id) for a in affected if isinstance(a, (Port, Service))}
+        edges = [r for r in relations if {r.source_id, r.target_id} & {a.id for a in affected}]
+        rebuilt, new_edges, ids = rekey(affected, edges, moves)
+        for old, new in ids.items():
+            if old in origin:
+                for asset in rebuilt:
+                    if asset.id == new:
+                        asset.metadata["reached_by_name"] = {
+                            **asset.metadata.get("reached_by_name", {}), origin[old]: True}
+
+        gone = {old for old, new in ids.items() if old != new}
+        gone_edges = {r.id for r in edges} - {r.id for r in new_edges}
+        self.dedup.remove(gone, gone_edges)
+        for asset in rebuilt:
+            if ids.get(asset.id) == asset.id:
+                self.dedup.replace_asset(asset)  # only what it refers to has changed
+                self.storage.upsert_asset(asset, run_id=self._active_run_id)
+            else:
+                self._absorb_asset(asset, stored=stored)
+        for relation in new_edges:
+            self._absorb_relation(relation, stored=stored)
+        self.storage.delete(gone, gone_edges)
+        self._earlier = {key: value for key, value in self._earlier.items() if key not in gone | gone_edges}
+
+    def _absorb_asset(self, item: BaseAsset, *, stored: bool) -> None:
+        """Add a moved asset to the one that has its new identity, if there is one."""
+
+        current = self.dedup.get_asset(item.id)
+        if stored and current is not None:
+            carry_over(current, item)
+        else:
+            if stored and (known := self.storage.get_asset(item.id)) is not None:
+                self.dedup.ingest_asset(known)
+            elif not stored:
+                self._remember_earlier(item)
+            current, _ = self.dedup.ingest_asset(item)
+        self.storage.upsert_asset(current, run_id=self._active_run_id)
+
+    def _absorb_relation(self, item: Relation, *, stored: bool) -> None:
+        """The same for a relation."""
+
+        current = self.dedup.get_relation(item.id)
+        if stored and current is not None:
+            carry_over(current, item)
+        else:
+            if stored and (known := self.storage.get_relation(item.id)) is not None:
+                self.dedup.ingest_relation(known)
+            elif not stored:
+                self._remember_earlier(item)
+            current, _ = self.dedup.ingest_relation(item)
+        self.storage.upsert_relation(current, run_id=self._active_run_id)
+
+    def _drop_contradictions(self) -> None:
+        """Remove relations that the assets they join do not support.
+
+        That includes edges of earlier runs, such as to a port closed since.
+        """
+
+        def asset(asset_id: str) -> BaseAsset | None:
+            return self.dedup.get_asset(asset_id) or self.storage.get_asset(asset_id)
+
+        touched = {item.id for item in self.dedup.all_assets()}
+        found = {r.id: r for r in self.storage.load_relations() if {r.source_id, r.target_id} & touched}
+        found.update({r.id: r for r in self.dedup.all_relations()})
+        wrong = {
+            key: why for key, relation in found.items()
+            if relation.relation_type not in ("observed_on", "vulnerable_to")  # see _relate
+            and (why := contradiction(relation, asset))
+        }
+        for key, why in wrong.items():
+            logger.debug("Dropped relation %s: %s", key, why)
+        if wrong:
+            self.dedup.remove(set(), set(wrong))
+            self.storage.delete(set(), set(wrong))
 
     async def _settle_derived(self, finding: Finding) -> None:
         """Store a derived finding if it is new or differs from the stored one."""

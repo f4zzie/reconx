@@ -16,6 +16,7 @@ from typing import Any
 from reconx.core.assets import UNVERIFIED_INTELLIGENCE, Finding, Service
 from reconx.core.correlation import CVEMatch, CVEProvider
 from reconx.core.evidence import Evidence, EvidenceBag
+from reconx.core.service_identity import PROBED, UNIDENTIFIED, WEB_SERVICES
 from reconx.enrichment.cpe import parse_cpe
 from reconx.enrichment.cpe_generator import (
     CPECandidate,
@@ -59,6 +60,75 @@ class EnrichmentResult:
         }
 
 
+def identify(service: Service) -> list[tuple[dict[str, Any], CPECandidate]]:
+    """The software each tool saw on a service, best supported first."""
+
+    found = [
+        (observation, candidate)
+        for observation in service.observations if observation["product"] or observation["cpe"]
+        for candidate in generate_cpe_candidates(
+            product=observation["product"], version=observation["version"],
+            existing_cpes=observation["cpe"], banner=observation["banner"],
+        ).candidates
+    ]
+    return sorted(found, key=lambda item: -item[0]["confidence"] * item[1].confidence)
+
+
+def _contradicting_versions(
+    candidate: CPECandidate, identified: list[tuple[dict[str, Any], CPECandidate]]
+) -> str:
+    """The versions of one product, if two tools give versions that cannot both be true."""
+
+    readings = {
+        (other.reading.low, other.reading.high): f"{other.reading.raw} ({observation['source']})"
+        for observation, other in identified
+        if (other.vendor, other.product) == (candidate.vendor, candidate.product) and other.matchable
+    }
+    known = [(low, high) for low, high in readings if low is not None and high is not None]
+    if any(a[1] < b[0] for a in known for b in known):
+        return ", ".join(sorted(readings[pair] for pair in known))
+    return ""
+
+
+def conflicts(service: Service) -> list[str]:
+    """Where tools contradict each other about one service.
+
+    Nothing is dropped because of a conflict: the port may have changed between
+    the scans, or a proxy may answer some tools and pass others on.
+    """
+
+    if len(service.observations) < 2:
+        return []
+    found: list[str] = []
+
+    def said(label: str, values: dict[str, set[str]]) -> None:
+        if len(values) > 1:
+            found.append(f"{label}: " + " / ".join(
+                f"{value} ({', '.join(sorted(who))})" for value, who in sorted(values.items())))
+
+    names: dict[str, set[str]] = {}
+    for observation in service.observations:
+        if observation["basis"] == PROBED and observation["name"] not in UNIDENTIFIED:
+            name = "http" if observation["name"] in WEB_SERVICES else observation["name"]
+            names.setdefault(name, set()).add(str(observation["source"]))
+    said("service", names)
+
+    identified = identify(service)
+    products: dict[str, set[str]] = {}
+    for observation in service.observations:
+        # The best candidate of this tool; the others come from banners and
+        # name further components of the same software.
+        own = [candidate for source, candidate in identified if source is observation]
+        if own and own[0].source != "ambiguous name":
+            products.setdefault(f"{own[0].vendor}:{own[0].product}", set()).add(str(observation["source"]))
+    said("product", products)
+    for product in products:
+        candidate = next(c for _, c in identified if f"{c.vendor}:{c.product}" == product)
+        if versions := _contradicting_versions(candidate, identified):
+            found.append(f"version of {product}: {versions}")
+    return found
+
+
 class CVEEnrichmentPipeline:
     """End-to-end CVE enrichment for service assets.
 
@@ -80,20 +150,19 @@ class CVEEnrichmentPipeline:
             version=service.version,
         )
 
-        if not service.product and not service.cpe:
+        identified = identify(service)
+        if not identified:
             result.enrichment_notes.append("No product fingerprint available")
             return result
 
-        result.cpe_candidates = generate_cpe_candidates(
-            product=service.product,
-            version=service.version,
-            existing_cpes=service.cpe,
-            banner=service.banner,
-        ).candidates
+        for _, candidate in identified:
+            if all((c.cpe23, c.source, c.original) != (candidate.cpe23, candidate.source, candidate.original)
+                   for c in result.cpe_candidates):
+                result.cpe_candidates.append(candidate)
         host_distribution = self._distribution(service)
 
         reported: set[str] = set()
-        for candidate in result.cpe_candidates:
+        for observation, candidate in identified:
             name = f"{candidate.vendor}:{candidate.product}"
             if not candidate.matchable:
                 result.enrichment_notes.append(f"Not looked up: {candidate.reasoning}")
@@ -104,6 +173,9 @@ class CVEEnrichmentPipeline:
             if candidate.reading.low is None:
                 result.enrichment_notes.append(f"{name} not compared: {candidate.reading.problem}")
                 continue
+            if versions := _contradicting_versions(candidate, identified):
+                result.enrichment_notes.append(f"{name} not compared: tools report different versions: {versions}")
+                continue
             matches, undecided = self._provider.match(candidate.vendor, candidate.product, candidate.reading)
             for record in undecided:
                 result.enrichment_notes.append(
@@ -113,8 +185,9 @@ class CVEEnrichmentPipeline:
                 if match.record.cve_id not in reported:
                     reported.add(match.record.cve_id)
                     distribution = candidate.reading.distribution or host_distribution
-                    result.findings.append(self._finding(service, candidate, match, distribution))
+                    result.findings.append(self._finding(service, observation, candidate, match, distribution))
 
+        result.enrichment_notes = list(dict.fromkeys(result.enrichment_notes))
         if not result.findings:
             result.enrichment_notes.append("No CVE matches found")
         return result
@@ -124,13 +197,17 @@ class CVEEnrichmentPipeline:
         """Distribution named by the banner or by an operating system CPE."""
 
         systems = [cpe.vendor for raw in service.cpe if (cpe := parse_cpe(raw)) and cpe.part == "o"]
-        return find_distribution(service.version, service.product, service.banner, *systems)
+        texts = [o[key] for o in service.observations for key in ("version", "product", "banner")]
+        return find_distribution(*texts, *systems)
 
     def _finding(
-        self, service: Service, candidate: CPECandidate, match: CVEMatch, distribution: str | None
+        self, service: Service, observation: dict[str, Any], candidate: CPECandidate, match: CVEMatch,
+        distribution: str | None,
     ) -> Finding:
         record, reading = match.record, candidate.reading
-        confidence = service.confidence * candidate.confidence
+        # What the tool that identified the product is worth. That other tools
+        # reached the same port says nothing about its version.
+        confidence = observation["confidence"] * candidate.confidence
         reasons = [
             f"{candidate.source} '{candidate.original}' identifies {candidate.vendor}:{candidate.product}",
             f"version {reading.text} is in the affected range {match.range.label}",
@@ -168,10 +245,12 @@ class CVEEnrichmentPipeline:
                 "service": {
                     "id": service.id,
                     "name": service.name,
-                    "product": service.product,
-                    "version": service.version,
-                    "banner": service.banner,
-                    "cpe": list(service.cpe),
+                    # As the tool that identified the product reported it.
+                    "product": observation["product"],
+                    "version": observation["version"],
+                    "banner": observation["banner"],
+                    "cpe": list(observation["cpe"]),
+                    "reported_by": observation["source"],
                 },
                 "observed_by": service.evidence.provenance(),
                 "dataset": self._provider.info.to_dict() if self._provider.info else None,
@@ -193,7 +272,9 @@ class CVEEnrichmentPipeline:
             confidence=confidence,
             tier="probable" if confidence >= 0.60 else "raw",
             status=UNVERIFIED_INTELLIGENCE,
-            metadata={"product": service.product, "version": service.version, "distribution": distribution},
+            metadata={
+                "product": observation["product"], "version": observation["version"], "distribution": distribution,
+            },
         )
 
     def enrich_services(self, services: list[Service]) -> list[EnrichmentResult]:

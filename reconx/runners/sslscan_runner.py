@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from reconx.runners.base import BaseRunner
+from reconx.utils.normalization import format_host
 
 
 class SslscanRunner(BaseRunner):
@@ -28,7 +29,8 @@ class SslscanRunner(BaseRunner):
         out = str(self.output_path_for(target, **kwargs))
         port = kwargs.get("port", 443)
         address = kwargs.get("address") or target
-        host_port = f"{address}:{port}" if port != 443 else address
+        host = format_host(address)  # an IPv6 address needs brackets
+        host_port = f"{host}:{port}" if port != 443 else host
         sni = kwargs.get("sni")
 
         return [

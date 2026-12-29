@@ -70,6 +70,17 @@ def safe_float(value: Any, default: float | None = None) -> float | None:
         return default
 
 
+def is_ffuf_record(record: dict[str, Any]) -> bool:
+    """Whether a record is an ffuf result rather than HTTP probe output.
+
+    Both adapters accept ``.json`` and ``.csv`` files. A record belongs to one
+    of them only: read by both, one observation would look like two tools.
+    """
+
+    return isinstance(record.get("input"), dict) or any(
+        key in record for key in ("FUZZ", "input.FUZZ", "position", "resultfile", "redirectlocation"))
+
+
 def pick_first(mapping: dict[str, Any], candidates: list[str], default: Any = None) -> Any:
     """Return first present key value from mapping."""
 

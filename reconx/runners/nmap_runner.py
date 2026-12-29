@@ -56,23 +56,26 @@ class NmapRunner(BaseRunner):
         hostname = kwargs.get("hostname")
         script_args = ["--script-args", f"http.host={hostname},tls.servername={hostname}"] if hostname else []
 
+        # Without -6 nmap refuses an IPv6 address and scans nothing.
+        family = ["-6"] if ":" in address else []
+
         if mode == "quick":
             # Fast top-1000 port scan
             return [
-                self.binary, "-sV", "-n", "--top-ports", "1000",
+                self.binary, *family, "-sV", "-n", "--top-ports", "1000",
                 "-T4", "--open", "-oX", out, address,
             ]
         elif mode == "stealth":
             # SYN scan if possible, no DNS, slower but quieter
             return [
-                self.binary, "-sS" if self.privileged() else "-sT", "-sV", "-Pn", "-n",
+                self.binary, *family, "-sS" if self.privileged() else "-sT", "-sV", "-Pn", "-n",
                 "-T2", "--open", "-oX", out, address,
             ]
         else:
             # Full scan: all ports + service + scripts, and OS when allowed.
             # nmap refuses to run at all if -O is given without privileges.
             return [
-                self.binary, "-sV", "-sC", *(["-O"] if self.privileged() else []), "-Pn", "-n",
+                self.binary, *family, "-sV", "-sC", *(["-O"] if self.privileged() else []), "-Pn", "-n",
                 "-p-", "-T4", "--open",
                 "--min-rate", "1000",
                 *script_args,

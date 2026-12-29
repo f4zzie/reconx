@@ -4,6 +4,23 @@
 
 ### Changed
 
+- **Asset identity**: A service is a host, protocol and port; an endpoint is a
+  host and URL. Observations of several tools about one of them are merged and
+  each tool's own answer is kept. Service and endpoint IDs change.
+- **Database upgrade**: An existing database is converted once, on the first
+  ingestion. The previous file is kept as `<name>.before-upgrade`.
+- **`resolves_to` relations** link a name to its address when DNS, the operator
+  or the tool that connected shows it. Reverse DNS names remain aliases.
+- **Evidence from earlier runs** of other tools is kept when an asset is seen
+  again. It used to be overwritten.
+- **Confidence** rises only with independent tools, not with repeated records.
+- **Event log**: The `events` table holds what each event reported instead of the
+  merged asset so far, which made databases grow with the square of the results.
+- **Web and TLS detection** in the port scan follows nmap's service detection
+  instead of the port number: TLS on 9443 is `https`, plain HTTP on 8443 is
+  `http`, and RPC over HTTP or SSH on 3000 is not probed as a website.
+- **Closed and filtered ports** no longer get services or `exposes` relations.
+- **IPv6**: Addresses are stored whole, bracketed in URLs, and scanned with `-6`.
 - **Finding status**: Findings are `confirmed`, `potential_exposure`,
   `unverified_intelligence` or `observation`. Confirmation needs direct evidence;
   version matches and path names never reach it.

@@ -349,9 +349,9 @@ def test_server_header_does_not_repeat_the_cves_of_a_port(tmp_path: Path) -> Non
     finally:
         orchestrator.close()
     assert len(findings(both)) == 1
-    notes = [a["metadata"]["cve_enrichment"]["notes"] for a in both["assets"]
-             if a["asset_type"] == "service" and not a["port_id"]]
-    assert any("Already reported for a port of this host: CVE-2023-44487" in n for n in notes[0])
+    # Both tools describe the one service of this port, each in its own words.
+    [service] = [a for a in both["assets"] if a["asset_type"] == "service"]
+    assert {o["source"]: o["product"] for o in service["observations"]} == {"nmap": "nginx", "http": "nginx/1.24.0"}
     # On its own, the header is reported.
     (tmp_path / "alone").mkdir()
     alone = report_for(tmp_path / "alone", {"url": "http://127.0.0.1/", "webserver": "nginx/1.24.0"})

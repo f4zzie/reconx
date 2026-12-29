@@ -160,6 +160,23 @@ class EvidenceBag:
             for item in sorted(self.items, key=lambda v: v.fingerprint)
         ]
 
+    def combined_confidence(self) -> float:
+        """Confidence from all sources together, 0 without evidence.
+
+        Only the strongest item of a source counts: a tool that repeats itself,
+        in one run or by scanning again, does not corroborate itself. No number
+        of agreeing tools makes something certain, hence the limit.
+        """
+
+        strongest: dict[str, float] = {}
+        for item in self.items:
+            strongest[item.source] = max(strongest.get(item.source, 0.0), item.confidence)
+        doubt = 1.0
+        for source in sorted(strongest):
+            doubt *= 1.0 - 0.9 * strongest[source]
+        bonus = min(0.20, 0.04 * max(0, len(strongest) - 1))
+        return round(min(0.99, 1.0 - doubt + bonus), 6)
+
     def source_count(self) -> int:
         """Return number of unique evidence sources represented."""
 
