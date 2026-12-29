@@ -290,14 +290,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         json_logs=settings.logging.json,
     )
 
-    if args.command == "scan":
-        return _run_active_scan(args, settings)
+    try:
+        if args.command == "scan":
+            return _run_active_scan(args, settings)
 
-    if args.command == "ingest":
-        summary = run_ingest_command(args, settings)
-        print_warnings(summary)
-        print_summary(summary, as_json=not args.text)
-        return 0
+        if args.command == "ingest":
+            summary = run_ingest_command(args, settings)
+            print_warnings(summary)
+            print_summary(summary, as_json=not args.text)
+            return 0
+    except KeyboardInterrupt:
+        sys.stderr.write("Cancelled. What was stored so far is kept; ingest the files again to complete it.\n")
+        return 130
 
     parser.error(f"Unsupported command: {args.command}")
     return 2

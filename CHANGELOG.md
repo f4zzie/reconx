@@ -45,6 +45,8 @@
   subfinder, vhost fuzzing) are no longer scanned automatically. Authorise them
   with `--scope`. No tool is asked to follow redirects to another
   host any more.
+- **Ctrl-C during ingestion** exits with 130 and marks the run `interrupted`. It
+  used to print a traceback or hang, and to leave the run `running`.
 - **Exit codes**: `reconx scan` returns 1 when the port scan fails, 2 for an
   invalid target and 130 after Ctrl-C. It used to return 0.
 - **Tool timeouts are enforced**: They were ignored while a tool kept running.

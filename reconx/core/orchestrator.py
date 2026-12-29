@@ -222,6 +222,9 @@ class Orchestrator:
                 },
                 metadata={"run_id": run.run_id},
             )
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            self.storage.update_run_status(run.run_id, "interrupted", ended=True)
+            raise
         except Exception as exc:  # noqa: BLE001
             self.storage.update_run_status(run.run_id, "failed", ended=True)
             await self.event_bus.emit(
