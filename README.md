@@ -41,6 +41,9 @@ reconx target.htb --no-ffuf
 # Custom wordlist for FFUF
 reconx target.htb --wordlist /path/to/wordlist.txt
 
+# Also scan a virtual host you are authorised to test
+reconx 10.10.11.5 --scope app.target.htb
+
 # Legacy: ingest existing scan files
 reconx ingest nmap.xml httpx.jsonl --profile deep
 ```
@@ -54,12 +57,32 @@ reconx target.htb
 ```
 
 1. **Checks dependencies** — reports missing tools and wordlists without installing them.
-2. **Phase 1: Port Scan** — full nmap with service detection, OS fingerprinting
+2. **Phase 1: Port Scan** — full nmap with service detection, and OS fingerprinting when run as root
 3. **Phase 2: HTTP Probe** — httpx against discovered web ports, tech stack detection
 4. **Phase 3: Dir Enum** — ffuf with seclists against each web port (skipped with `--no-ffuf`)
 5. **Phase 4: Optional web checks** — Nikto and WPScan remain conditional.
 6. **Phase 5: Analysis** — correlates everything into an asset graph, enriches with CVE data, scores findings
 7. **Reports** — Rich TUI with severity-colored findings, saves full results to workspace
+
+## Scope
+
+Only the target you type is scanned. Names found in PTR records, certificates,
+redirects, subdomain lists or vhost fuzzing are listed as observations and get no
+traffic until you add them with `--scope` (repeatable):
+
+| Entry | Authorises |
+|---|---|
+| `--scope app.target.htb` | This exact name, at an address that is already authorised. Without DNS it is reached at the target's address with a `Host` header, so `.htb` names work without `/etc/hosts` |
+| `--scope app.target.htb=10.10.11.6` | This exact name at this address; DNS is not used |
+| `--scope 10.10.11.6` | This address |
+| `--scope 10.10.11.0/28` | Addresses that authorised names may resolve to; starts no scans by itself |
+
+There are no wildcards, and a name does not include its subdomains. Names are
+resolved once and connections use that address. Every decision and its reason is
+saved in `scope.json` in the workspace. Vhost fuzzing runs for authorised domains
+only, and directory enumeration covers the target and each `--scope` host.
+
+For a domain target, subfinder queries its public sources about the name.
 
 ## Install
 
@@ -84,6 +107,7 @@ reconx/
 ├── runners/                 # Tool execution
 │   ├── deps.py              # Check tool and wordlist availability
 │   ├── base.py              # Abstract runner framework
+│   ├── process.py           # Subprocess deadlines and process-group cleanup
 │   ├── nmap_runner.py       # Nmap execution (quick/full/stealth modes)
 │   ├── httpx_runner.py      # HTTP probing with tech detection
 │   └── ffuf_runner.py       # Directory enumeration with seclists
@@ -91,6 +115,7 @@ reconx/
 │   ├── target.py            # Target parsing (IP/domain/CIDR)
 │   └── pipeline.py          # Phase-based recon flow
 ├── core/                    # Analysis engine
+│   ├── scope.py             # Default-deny scope policy
 │   ├── assets.py            # Typed asset graph (Host/Port/Service/Endpoint/Finding)
 │   ├── evidence.py          # Provenance tracking
 │   ├── dedup.py             # Identity-based deduplication
@@ -124,9 +149,15 @@ reconx/
 |---|---|
 | `--no-ffuf` | Skip FFUF directory and vhost enumeration |
 | `--wordlist PATH` | Custom wordlist for FFUF enumeration |
+| `--scope ENTRY` | Authorise one more destination (see [Scope](#scope)); repeatable |
+| `--tool-timeout SECONDS` | Time limit for each tool run, instead of the built-in limits |
 | `--mode MODE` | Scan mode: quick, web, full (default: full) |
 | `--output-dir DIR` | Custom output directory |
 | `--debug` | Enable debug output |
+
+Exit codes: `0` scan finished, `1` nmap is missing or the port scan failed, `2`
+invalid arguments or target, `130` cancelled with Ctrl-C (finished phases are
+still analysed).
 
 ## FFUF Response Classification
 

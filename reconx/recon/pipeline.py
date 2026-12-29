@@ -1,26 +1,30 @@
 """Phase-based recon pipeline with live terminal output.
 
 Intelligent tool chaining:
-  1. Nmap → extracts domains from redirects/certs
-  2. If domain found → vhost/subdomain enum with ffuf
+  1. Nmap → observes domains in redirects/certs/PTR records
+  2. For observed domains that are in scope → vhost/subdomain enum with ffuf
   3. Service-specific tools based on discovered ports
   4. Dir enum + optional web checks
+
+Every destination comes from :class:`~reconx.core.scope.ScopePolicy`. Discovered
+names are recorded, but receive no traffic unless authorised with ``--scope``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import re
-import subprocess
+import socket
+import threading
 import time
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from reconx.adapters.utils import pick_first, safe_int
 from reconx.core.ffuf_classification import (
@@ -30,9 +34,12 @@ from reconx.core.ffuf_classification import (
     build_baseline,
     build_fingerprint,
 )
+from reconx.core.scope import Origin, ScopeDecision, ScopeEntry, ScopePolicy
+from reconx.recon.pinned_http import can_connect, fetch
 from reconx.recon.target import Target
 from reconx.runners.base import RunResult
 from reconx.runners.deps import check_tool
+from reconx.utils.terminal import clean, escape, show
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +53,27 @@ except ImportError:
 
 SSL_PORTS = {443, 8443, 993, 995, 465}
 SMB_PORTS = {139, 445}
+
+# Blocked hosts printed per phase; the full list is always in scope.json.
+MAX_BLOCKED_SHOWN = 15
+
+
+def reverse_lookup(address: str, timeout: float = 5.0) -> list[str]:
+    """PTR names for an address, bounded so a dead resolver cannot stall a scan."""
+
+    names: list[str] = []
+
+    def lookup() -> None:
+        try:
+            host, aliases, _ = socket.gethostbyaddr(address)
+            names.extend([host, *aliases])
+        except (OSError, UnicodeError):
+            pass
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return list(names)
 
 
 @dataclass
@@ -68,6 +96,14 @@ class ReconResult:
     # FFUF baselines keyed by output file path, used to classify results with
     # identical rules whether they are displayed live or imported later.
     ffuf_baselines: dict[str, BaselineProfile] = field(default_factory=dict)
+    # Every destination considered, with the reason it was allowed or refused.
+    scope_decisions: list[ScopeDecision] = field(default_factory=list)
+    # Names known for scanned addresses; nmap runs without DNS, so its XML has none.
+    host_names: dict[str, list[str]] = field(default_factory=dict)
+    cancelled: bool = False
+    # Tool failures as "tool: reason", in the order they happened.
+    failures: list[str] = field(default_factory=list)
+    port_scan_ok: bool = False
 
 
 class ReconPipeline:
@@ -80,9 +116,16 @@ class ReconPipeline:
         console: Any = None,
         no_ffuf: bool = False,
         wordlist: str | None = None,
+        scope: ScopePolicy | list[ScopeEntry] | None = None,
+        tool_timeout: float | None = None,
     ):
         self.target = target
-        self.workspace = workspace
+        # Raises ValueError for an unusable target, before anything is created.
+        self.scope = scope if isinstance(scope, ScopePolicy) else ScopePolicy(target, scope or [])
+        self._observed_in: dict[str, str] = {}
+        self.tool_timeout = tool_timeout
+        # Absolute, because it is also the working directory of every tool.
+        self.workspace = workspace = Path(workspace).absolute()
         workspace.mkdir(parents=True, exist_ok=True)
         self.mode = mode
         self.c = console or (Console() if HAS_RICH else None)
@@ -94,10 +137,21 @@ class ReconPipeline:
         self.ffuf_baselines: dict[str, BaselineProfile] = {}
 
     def run(self) -> ReconResult:
-        r = ReconResult(target=self.target, workspace=self.workspace)
+        r = ReconResult(target=self.target, workspace=self.workspace, ffuf_baselines=self.ffuf_baselines)
         start = time.monotonic()
         self._banner()
+        try:
+            self._run_phases(r)
+        except KeyboardInterrupt:
+            # The running tool is already stopped; finished phases stay usable.
+            r.cancelled = True
+            self._say("\n  [bold yellow]Scan cancelled; keeping the results of finished phases[/]")
+        finally:
+            self._finish_scope(r)
+            r.total_duration = time.monotonic() - start
+        return r
 
+    def _run_phases(self, r: ReconResult) -> None:
         # Passive recon for domain targets
         if self.target.kind == "domain" and self.mode != "quick":
             self._phase_passive(r)
@@ -105,9 +159,10 @@ class ReconPipeline:
         # Port scan (always)
         self._phase_portscan(r)
 
+        self._report_observed(r.discovered_domains)
+
         if self.mode == "quick":
-            r.total_duration = time.monotonic() - start
-            return r
+            return
 
         # Subdomain/vhost enum if we found a domain
         if r.discovered_domains and self.mode != "quick" and not self.no_ffuf:
@@ -125,8 +180,55 @@ class ReconPipeline:
 
         self._phase_optional_web_checks(r)
 
-        r.total_duration = time.monotonic() - start
-        return r
+    # ── Scope ─────────────────────────────────────────────────────────────
+
+    def _report_observed(self, names: list[str], source: str = "scan output") -> None:
+        """Show which observed names are out of scope, and why."""
+
+        blocked = [
+            decision for name in names
+            if not (decision := self.scope.check(name, source=self._observed_in.get(name, source))).allowed
+        ]
+        for decision in blocked[:MAX_BLOCKED_SHOWN]:
+            self._say(f"    [yellow]⊘ not scanned:[/] {escape(decision.host)} — {escape(decision.reason)}")
+        if len(blocked) > MAX_BLOCKED_SHOWN:
+            self._say(f"    [yellow]⊘ {len(blocked) - MAX_BLOCKED_SHOWN} more not scanned; see scope.json[/]")
+
+    def _finish_scope(self, r: ReconResult) -> None:
+        r.scope_decisions = list(self.scope.decisions)
+        r.host_names = self.scope.names_by_address()
+        address = self.scope.primary_address
+        for name, source in self._observed_in.items():
+            if address and source == "PTR record":
+                r.host_names.setdefault(address, []).append(name)
+        (self.workspace / "scope.json").write_text(
+            json.dumps({"target": self.target.value, "decisions": [d.to_dict() for d in r.scope_decisions]}, indent=2),
+            encoding="utf-8",
+        )
+
+    def _say(self, markup: str) -> None:
+        if self.c and HAS_RICH:
+            show(self.c, markup, clean(markup))
+
+    def _timeout(self, default: float) -> float:
+        return self.tool_timeout or default
+
+    def _origins(self, port: int) -> list[Origin]:
+        """Authorised origins on a port: the target, then each ``--scope`` host."""
+
+        scheme = "https" if port in SSL_PORTS else "http"
+        hosts = [self.scope.target_host, *self.scope.extra_hosts]
+        return [origin for host in hosts if (origin := self.scope.origin(host, port, scheme)) is not None]
+
+    def _fingerprint_origin(self, port: int) -> Origin | None:
+        """The origin for single-shot tools.
+
+        A bare IP usually only redirects to its virtual host, so the first
+        authorised name on the target address is preferred.
+        """
+
+        origins = [o for o in self._origins(port) if o.address == self.scope.primary_address]
+        return next((o for o in origins if o.is_virtual_host), origins[0] if origins else None)
 
     # ── Phase: Passive Recon ──────────────────────────────────────────────
 
@@ -136,12 +238,12 @@ class ReconPipeline:
             self._header("SUBFINDER", f"Subdomain Enumeration — {domain}")
             from reconx.runners.subfinder_runner import SubfinderRunner
             runner = SubfinderRunner(self.workspace)
-            run = runner.run_live(domain, timeout=120, console=self.c,
-                line_filter=lambda l: f"    [green]→[/] [bold]{l.strip()}[/]" if l.strip() else None)
+            run = runner.run_live(domain, timeout=self._timeout(120), console=self.c,
+                line_filter=lambda l: f"    [green]→[/] [bold]{escape(l.strip())}[/]" if l.strip() else None)
             if run.output_path:
                 r.subdomains = [l.strip() for l in run.output_path.read_text().splitlines() if l.strip()]
                 r.output_files.append(run.output_path)
-            self._done(run, f"{len(r.subdomains)} subdomain(s) found")
+            self._done(r, run, f"{len(r.subdomains)} subdomain(s) found")
 
     # ── Phase: Port Scan ──────────────────────────────────────────────────
 
@@ -152,7 +254,7 @@ class ReconPipeline:
         nmap_mode = "quick" if self.mode == "quick" else "full"
 
         def filt(line):
-            l = line.strip()
+            l = escape(line.strip())
             if not l:
                 return None
             if "/tcp" in l or "/udp" in l:
@@ -171,8 +273,17 @@ class ReconPipeline:
                 return None
             return f"    [dim]{l}[/]"
 
-        run = runner.run_live(self.target.value, timeout=900, console=self.c,
-                               line_filter=filt, mode=nmap_mode)
+        if self.target.kind != "cidr" and self.scope.primary_address is None:
+            self._report_observed([self.target.value], "target")
+            return
+        if note := runner.privilege_note(nmap_mode):
+            self._say(f"    [yellow]⚠ {note}[/]")
+        # An interrupted nmap leaves no usable XML, so ranges get far more time.
+        limit = self._timeout(4 * 3600 if self.target.kind == "cidr" else 900)
+        run = runner.run_live(self.target.value, timeout=limit, console=self.c,
+                               line_filter=filt, mode=nmap_mode, address=self.scope.primary_address,
+                               hostname=self.scope.target_host if self.target.kind == "domain" else None)
+        r.port_scan_ok = run.success
         if run.success and run.output_path:
             r.output_files.append(run.output_path)
             ports = self._parse_nmap_ports(run.output_path)
@@ -184,11 +295,16 @@ class ReconPipeline:
 
             # Extract domains from nmap (redirects, certs, hostnames)
             domains = self._extract_domains_from_nmap(run.output_path)
+            if self.scope.primary_address:
+                for name in reverse_lookup(self.scope.primary_address):
+                    if name.lower() != self.target.value:
+                        self._observed_in.setdefault(name.lower(), "PTR record")
+                        domains = sorted({*domains, name.lower()})
             r.discovered_domains = domains
             if domains and self.c and HAS_RICH:
-                self.c.print(f"    [bold magenta]Domains found: {', '.join(domains)}[/]")
+                self.c.print(f"    [bold magenta]Domains found: {escape(', '.join(domains))}[/]")
 
-        self._done(run, f"{len(r.open_ports)} open ports | web: {r.web_ports}")
+        self._done(r, run, f"{len(r.open_ports)} open ports | web: {r.web_ports}")
 
     # ── Phase: VHost/Subdomain Enum ───────────────────────────────────────
 
@@ -196,23 +312,28 @@ class ReconPipeline:
         from reconx.runners.ffuf_runner import FfufRunner
         runner = FfufRunner(self.workspace)
 
+        # Vhost discovery only varies the Host header; every request goes to the
+        # pinned address of an authorised domain.
+        port = 80 if 80 in r.web_ports or not r.web_ports else r.web_ports[0]
+        scheme = "https" if port in SSL_PORTS else "http"
+        known = set(r.subdomains)
+
         for domain in r.discovered_domains:
+            origin = self.scope.origin(domain, port, scheme, source=self._observed_in.get(domain))
+            if origin is None:
+                continue
             self._header("FFUF", f"VHost/Subdomain Enum — *.{domain}")
-            cmd = runner.build_vhost_command(self.target.value, domain)
-            safe = re.sub(r"[^a-zA-Z0-9._\-]", "_", domain)
-            out = self.workspace / f"ffuf_vhost_{safe}.json"
-
-            # Build an origin/virtual-host-specific baseline so soft-404 and
-            # wildcard responses can be distinguished from genuine discoveries.
-            baseline_url = f"http://{self.target.value}"
-            baseline = self._build_ffuf_baseline(baseline_url)
-            self.ffuf_baselines[str(out)] = baseline
-
-            run = self._run_live(cmd, out, "ffuf", 300,
-                line_filter=self._ffuf_result_filter)
+            port_suffix = origin.host_header.removeprefix(origin.host)
+            run = runner.run_live(
+                origin.address, timeout=self._timeout(300), console=self.c, line_filter=self._ffuf_result_filter,
+                vhost_domain=domain, url=origin.connect_url, port_suffix=port_suffix,
+                sni=domain if scheme == "https" else None)
 
             if run.output_path:
-                r.output_files.append(run.output_path)
+                # The word under test is the Host header, so calibrate with random
+                # host names rather than random paths.
+                baseline = self._build_ffuf_baseline(origin.url, vhost_domain=domain)
+                self._collect_ffuf(r, run.output_path, baseline)
                 classified = self._classify_ffuf_results(run.output_path, baseline)
                 subs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
                 for sub in subs:
@@ -224,21 +345,27 @@ class ReconPipeline:
             if r.subdomains and self.c and HAS_RICH:
                 self.c.print("\n  [bold green]Found subdomains:[/]")
                 for s in r.subdomains:
-                    self.c.print(f"    [bold cyan]• {s}[/]")
-            self._done(run, f"{len(r.subdomains)} subdomain(s)")
+                    self.c.print(f"    [bold cyan]• {escape(s)}[/]")
+            self._done(r, run, f"{len(r.subdomains)} subdomain(s)")
+        self._report_observed([s for s in r.subdomains if s not in known], "vhost enumeration")
 
     # ── Phase: Service Enum ───────────────────────────────────────────────
 
     def _phase_service_enum(self, r: ReconResult):
+        origin = self._fingerprint_origin(r.web_ports[0])
+        if origin is None:
+            self._report_observed([self.scope.target_host], "target")
+            return
+        host_header = origin.host_header if origin.is_virtual_host else None
+
         # WAF
-        if r.web_urls and self._has("wafw00f"):
-            url = r.web_urls[0]
+        if self._has("wafw00f"):
             self._header("WAFW00F", "WAF Detection")
             from reconx.runners.wafw00f_runner import Wafw00fRunner
             runner = Wafw00fRunner(self.workspace)
 
             def waf_filt(l):
-                l = l.strip()
+                l = escape(l.strip())
                 if not l:
                     return None
                 if "no waf" in l.lower() or "no firewall" in l.lower():
@@ -249,19 +376,24 @@ class ReconPipeline:
                     return f"    [dim]{l}[/]"
                 return None
 
-            run = runner.run_live(url, timeout=60, console=self.c, line_filter=waf_filt)
+            run = runner.run_live(origin.connect_url, timeout=self._timeout(60), console=self.c, line_filter=waf_filt,
+                                  host_header=host_header)
             if run.output_path:
                 r.output_files.append(run.output_path)
                 r.has_waf, r.waf_name = self._parse_waf(run.output_path)
-            self._done(run, f"[red]WAF: {r.waf_name}[/]" if r.has_waf else "[green]No WAF[/]")
+            if r.has_waf:
+                message = f"[red]WAF: {escape(str(r.waf_name))}[/]"
+            else:
+                message = "[green]No WAF[/]" if run.success else "WAF check incomplete"
+            self._done(r, run, message)
 
         # WhatWeb
-        if r.web_urls and self._has("whatweb"):
+        if self._has("whatweb"):
             self._header("WHATWEB", "Technology Fingerprinting")
             from reconx.runners.whatweb_runner import WhatwebRunner
             runner = WhatwebRunner(self.workspace)
-            run = runner.run_live(r.web_urls[0], timeout=120, console=self.c,
-                line_filter=lambda l: f"    [cyan]{l.strip()}[/]" if l.strip() and "ERROR" not in l else None)
+            run = runner.run_live(origin.connect_url, timeout=self._timeout(120), console=self.c, host_header=host_header,
+                line_filter=lambda l: f"    [cyan]{escape(l.strip())}[/]" if l.strip() and "ERROR" not in l else None)
             if run.output_path:
                 r.output_files.append(run.output_path)
                 r.technologies = self._parse_whatweb(run.output_path)
@@ -270,8 +402,8 @@ class ReconPipeline:
                 self.c.print("\n  [bold green]Technologies detected:[/]")
                 for t in r.technologies:
                     color = "bold red" if "wordpress" in t.lower() else "cyan"
-                    self.c.print(f"    [{color}]• {t}[/]")
-            self._done(run, f"{len(r.technologies)} tech(s)")
+                    self.c.print(f"    [{color}]• {escape(t)}[/]")
+            self._done(r, run, f"{len(r.technologies)} tech(s)")
 
         # httpx (only if Go version is available)
         from reconx.runners.httpx_runner import HttpxRunner
@@ -286,9 +418,9 @@ class ReconPipeline:
                 try:
                     d = json.loads(line)
                     code = d.get("status_code", "?")
-                    url = d.get("url", "?")
-                    title = d.get("title", "")
-                    techs = ", ".join(d.get("tech", []))
+                    url = escape(clean(str(d.get("url", "?"))))
+                    title = escape(clean(str(d.get("title", ""))))
+                    techs = escape(clean(", ".join(d.get("tech", []))))
                     c = "green" if 200 <= int(code) < 300 else "yellow" if int(code) < 400 else "red"
                     parts = f"[{c}][{code}][/] [bold]{url}[/]"
                     if title:
@@ -298,14 +430,15 @@ class ReconPipeline:
                     return f"    {parts}"
                 except Exception:
                     if line.strip():
-                        return f"    [dim]{line.strip()}[/]"
+                        return f"    [dim]{escape(line.strip())}[/]"
                     return None
 
-            run = runner.run_live(self.target.value, timeout=120, console=self.c,
-                                   line_filter=httpx_filt, stdin_data=stdin_data, ports=r.web_ports)
+            run = runner.run_live(self.target.value, timeout=self._timeout(120), console=self.c,
+                                   line_filter=httpx_filt, stdin_data=stdin_data, ports=r.web_ports,
+                                   allow=self.scope.target_addresses)
             if run.output_path:
                 r.output_files.append(run.output_path)
-            self._done(run, f"{run.stdout_lines} endpoint(s)")
+            self._done(r, run, f"{run.stdout_lines} endpoint(s)")
         else:
             if self.c and HAS_RICH:
                 self.c.print("\n  [yellow]⚠ httpx-toolkit not installed (apt install httpx-toolkit) — skipping HTTP probe[/]")
@@ -313,17 +446,21 @@ class ReconPipeline:
         # SSL
         if r.ssl_ports and self._has("sslscan"):
             for port in r.ssl_ports[:2]:
+                ssl_origin = self._fingerprint_origin(port)
+                if ssl_origin is None:
+                    continue
                 self._header("SSLSCAN", f"SSL/TLS (port {port})")
                 from reconx.runners.sslscan_runner import SslscanRunner
                 sr = SslscanRunner(self.workspace)
-                run = sr.run_live(self.target.value, timeout=60, console=self.c,
-                    line_filter=lambda l: f"    [red]{l.strip()}[/]" if "vulnerable" in l.lower() or "weak" in l.lower()
-                        else f"    [green]{l.strip()}[/]" if "accepted" in l.lower()
-                        else f"    [dim]{l.strip()}[/]" if l.strip() else None,
-                    port=port)
+                run = sr.run_live(self.target.value, timeout=self._timeout(60), console=self.c,
+                    line_filter=lambda l: f"    [red]{escape(l.strip())}[/]" if "vulnerable" in l.lower() or "weak" in l.lower()
+                        else f"    [green]{escape(l.strip())}[/]" if "accepted" in l.lower()
+                        else f"    [dim]{escape(l.strip())}[/]" if l.strip() else None,
+                    port=port, address=ssl_origin.address,
+                    sni=ssl_origin.host if ssl_origin.is_virtual_host else None)
                 if run.output_path:
                     r.output_files.append(run.output_path)
-                self._done(run, f"Port {port}")
+                self._done(r, run, f"Port {port}")
 
     # ── Phase: SMB Enum ───────────────────────────────────────────────────
 
@@ -331,13 +468,16 @@ class ReconPipeline:
         self._header("ENUM4LINUX", "SMB Enumeration")
         from reconx.runners.enum4linux_runner import Enum4linuxRunner
         runner = Enum4linuxRunner(self.workspace)
-        run = runner.run_live(self.target.value, timeout=300, console=self.c,
-            line_filter=lambda l: f"    [bold yellow]{l}[/]" if l.startswith("[+]")
-                else f"    [red]{l}[/]" if l.startswith("[-]")
-                else f"    [dim]{l}[/]" if l.strip() and not l.startswith("[*]") else None)
+        address = self.scope.primary_address
+        if address is None:
+            return
+        run = runner.run_live(address, timeout=self._timeout(300), console=self.c,
+            line_filter=lambda l: f"    [bold yellow]{escape(l)}[/]" if l.startswith("[+]")
+                else f"    [red]{escape(l)}[/]" if l.startswith("[-]")
+                else f"    [dim]{escape(l)}[/]" if l.strip() and not l.startswith("[*]") else None)
         if run.output_path:
             r.output_files.append(run.output_path)
-        self._done(run, "SMB enum complete")
+        self._done(r, run, "SMB enum complete")
 
     # ── Phase: Dir Enum ───────────────────────────────────────────────────
 
@@ -345,58 +485,51 @@ class ReconPipeline:
         from reconx.runners.ffuf_runner import FfufRunner
         runner = FfufRunner(self.workspace)
 
-        # Build list of base URLs to enumerate: primary target + subdomains
-        targets: list[tuple[str, int]] = []  # (base_url, port)
-        for port in r.web_ports:
-            scheme = "https" if port in SSL_PORTS else "http"
-            base = f"{scheme}://{self.target.value}" if port in (80, 443) else f"{scheme}://{self.target.value}:{port}"
+        # The target plus every host authorised with --scope. Observed domains and
+        # subdomains are not in this list; _report_observed says why.
+        origins = [origin for port in r.web_ports for origin in self._origins(port)]
 
-            # If we found a domain, use it instead of IP
-            if r.discovered_domains:
-                domain = r.discovered_domains[0]
-                base = f"{scheme}://{domain}" if port in (80, 443) else f"{scheme}://{domain}:{port}"
-
-            targets.append((base, port))
-
-        # Also enumerate directories on discovered subdomains
-        for sub in r.subdomains:
-            for port in r.web_ports:
-                scheme = "https" if port in SSL_PORTS else "http"
-                base = f"{scheme}://{sub}" if port in (80, 443) else f"{scheme}://{sub}:{port}"
-                targets.append((base, port))
-
-        for base, port in targets:
+        for origin in origins:
+            base, port = origin.url, origin.port
             self._header("FFUF", f"Directory Enum → {base}")
-            run = runner.run_live(self.target.value, timeout=300, console=self.c,
+            # Ports were found on the target; another address may not have them.
+            if origin.address != self.scope.primary_address and not can_connect(origin):
+                self._say(f"    [yellow]⊘ skipped: {origin.address}:{port} is not reachable[/]")
+                continue
+            run = runner.run_live(self.target.value, timeout=self._timeout(300), console=self.c,
                 line_filter=self._ffuf_result_filter,
-                url=f"{base}/FUZZ", port=port, wordlist=self.wordlist)
+                url=f"{origin.connect_url}/FUZZ", port=port, wordlist=self.wordlist,
+                origin_host=origin.host,
+                host_header=origin.host_header if origin.is_virtual_host else None,
+                sni=origin.host if origin.is_virtual_host and origin.scheme == "https" else None)
             if run.output_path:
-                r.output_files.append(run.output_path)
                 # Classify against a per-origin baseline so soft-404s and
                 # wildcards are not presented as discovered directories.
-                out_path = str(run.output_path)
-                baseline = self.ffuf_baselines.get(out_path)
-                if baseline is None:
-                    baseline = self._build_ffuf_baseline(base)
-                    self.ffuf_baselines[out_path] = baseline
+                baseline = self._build_ffuf_baseline(base)
+                self._collect_ffuf(r, run.output_path, baseline)
                 classified = self._classify_ffuf_results(run.output_path, baseline)
                 dirs = [c.fuzz_value for c in classified if c.is_endpoint_worthy]
                 if dirs and self.c and HAS_RICH:
                     self.c.print("\n  [bold green]Found directories:[/]")
                     for d in dirs:
-                        self.c.print(f"    [bold cyan]• {base}/{d}[/]")
-            self._done(run, f"Port {port}")
+                        self.c.print(f"    [bold cyan]• {escape(f'{base}/{d}')}[/]")
+            self._done(r, run, f"Port {port}")
 
     def _phase_optional_web_checks(self, r: ReconResult) -> None:
         # Nikto
-        if r.web_ports and self._has("nikto"):
-            port = r.web_ports[0]
+        origin = self._fingerprint_origin(r.web_ports[0]) if r.web_ports else None
+        if origin is None:
+            return
+        vhost = origin.host if origin.is_virtual_host else None
+
+        if self._has("nikto"):
+            port = origin.port
             self._header("NIKTO", f"Web Vuln Scan (port {port})")
             from reconx.runners.nikto_runner import NiktoRunner
             nikto = NiktoRunner(self.workspace)
 
             def nikto_filt(l):
-                l = l.strip()
+                l = escape(l.strip())
                 if not l or l.startswith("-"):
                     return None
                 if l.startswith("+"):
@@ -405,45 +538,39 @@ class ReconPipeline:
                     return f"    [yellow]{l}[/]"
                 return None
 
-            run = nikto.run_live(self.target.value, timeout=120, console=self.c,
-                                 line_filter=nikto_filt, port=port)
+            run = nikto.run_live(self.target.value, timeout=self._timeout(150), console=self.c,
+                                 line_filter=nikto_filt, port=port, url=origin.connect_url, vhost=vhost)
             if run.output_path:
                 r.output_files.append(run.output_path)
                 items = self._parse_nikto_findings(run.output_path)
                 if items and self.c and HAS_RICH:
                     self.c.print("\n  [bold green]Nikto findings:[/]")
                     for item in items:
-                        self.c.print(f"    [yellow]• {item}[/]")
-            self._done(run, f"Port {port}")
+                        self.c.print(f"    [yellow]• {escape(clean(item))}[/]")
+            self._done(r, run, f"Port {port}")
 
         # WPScan
         if r.is_wordpress and self._has("wpscan"):
-            url = r.web_urls[0] if r.web_urls else f"http://{self.target.value}"
             self._header("WPSCAN", "WordPress Scan")
             from reconx.runners.wpscan_runner import WpscanRunner
             wpscan = WpscanRunner(self.workspace)
-            run = wpscan.run_live(self.target.value, timeout=300, console=self.c,
-                line_filter=lambda l: f"    [bold red]{l}[/]" if "VULNERABLE" in l
-                    else f"    [yellow]{l}[/]" if l.startswith("[+]") or l.startswith("[!]")
+            run = wpscan.run_live(self.target.value, timeout=self._timeout(300), console=self.c,
+                line_filter=lambda l: f"    [bold red]{escape(l)}[/]" if "VULNERABLE" in l
+                    else f"    [yellow]{escape(l)}[/]" if l.startswith("[+]") or l.startswith("[!]")
                     else None,
-                url=url)
+                url=origin.connect_url, vhost=origin.host_header if vhost else None)
             if run.output_path:
                 r.output_files.append(run.output_path)
-            self._done(run, "WordPress scan")
+            self._done(r, run, "WordPress scan")
 
     # ── Helpers ───────────────────────────────────────────────────────────
 
     def _has(self, name: str) -> bool:
         return check_tool(name).installed
 
-    @staticmethod
-    def _strip_ansi(text: str) -> str:
-        """Remove ANSI escape codes from text."""
-        return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]|\x1b\[\?[0-9;]*[a-zA-Z]', '', text)
-
     def _ffuf_result_filter(self, line: str):
         """Only show actual ffuf findings, skip all noise."""
-        l = self._strip_ansi(line).strip()
+        l = clean(line).strip()
         if not l:
             return None
         # Skip ffuf banner, progress, config lines
@@ -456,42 +583,8 @@ class ReconPipeline:
             parts = l.split("[Status:", 1)
             name = parts[0].strip()
             status = "[Status:" + parts[1] if len(parts) > 1 else ""
-            return f"    [bold green]→[/] [bold]{name}[/]  [dim]{status}[/]"
+            return f"    [bold green]→[/] [bold]{escape(name)}[/]  [dim]{escape(status)}[/]"
         return None
-
-    def _run_live(self, cmd, out: Path, tool: str, timeout: int, **kw) -> RunResult:
-        line_filter = kw.get("line_filter")
-        start = time.monotonic()
-        lines = 0
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, cwd=str(self.workspace))
-            if proc.stdout:
-                for line in proc.stdout:
-                    lines += 1
-                    if line_filter:
-                        d = line_filter(line.rstrip("\n"))
-                        if d and self.c and HAS_RICH:
-                            self.c.print(d)
-            proc.wait(timeout=timeout)
-            dur = time.monotonic() - start
-            success = proc.returncode == 0
-            return RunResult(
-                tool=tool,
-                success=success,
-                output_path=out if out.exists() and out.stat().st_size > 0 else None,
-                duration=dur,
-                return_code=proc.returncode,
-                stdout_lines=lines,
-                error=None if success else f"Exit code {proc.returncode}",
-            )
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            return RunResult(tool=tool, success=False, output_path=None,
-                duration=time.monotonic()-start, return_code=-1, error="Timeout")
-        except FileNotFoundError:
-            return RunResult(tool=tool, success=False, output_path=None,
-                duration=0, return_code=-1, error="Not found")
 
     def _parse_nmap_ports(self, xml: Path) -> dict:
         ports: dict[str, list[int]] = {"all": [], "web": [], "ssl": [], "smb": []}
@@ -516,28 +609,33 @@ class ReconPipeline:
 
     def _extract_domains_from_nmap(self, xml: Path) -> list[str]:
         """Extract domain names from nmap output (redirects, hostnames, certs)."""
-        domains = set()
+        domains: set[str] = set()
+
+        def observe(name: str, source: str) -> None:
+            domains.add(name)
+            self._observed_in.setdefault(name, source)
+
         try:
             raw = xml.read_text()
             # Redirect targets: "redirect to http://example.htb/"
             for m in re.finditer(r'redirect to https?://([a-zA-Z0-9._-]+\.htb)', raw, re.I):
-                domains.add(m.group(1).lower())
+                observe(m.group(1).lower(), "redirect")
             for m in re.finditer(r'redirect to https?://([a-zA-Z0-9._-]+\.[a-z]{2,})', raw, re.I):
                 d = m.group(1).lower()
                 if not d.replace(".", "").isdigit():  # Skip IPs
-                    domains.add(d)
+                    observe(d, "redirect")
             # Hostnames from nmap XML
             tree = ET.parse(xml)
             for hn in tree.iter("hostname"):
                 name = hn.get("name", "").lower()
                 if name and not name.replace(".", "").isdigit():
-                    domains.add(name)
+                    observe(name, "PTR record" if hn.get("type") == "PTR" else "nmap host name")
             # SSL cert commonName / altNames
             for script in tree.iter("script"):
                 if script.get("id") in ("ssl-cert", "http-title"):
                     output = script.get("output", "")
                     for m in re.finditer(r'commonName=([a-zA-Z0-9._-]+\.[a-z]{2,})', output):
-                        domains.add(m.group(1).lower())
+                        observe(m.group(1).lower(), "certificate")
         except Exception:
             pass
         # Remove the target IP itself
@@ -613,8 +711,18 @@ class ReconPipeline:
 
     # ── FFUF baseline + classification ──────────────────────────────
 
-    def _build_ffuf_baseline(self, base_url: str) -> BaselineProfile:
+    def _collect_ffuf(self, r: ReconResult, path: Path, baseline: BaselineProfile) -> None:
+        """Hand one result file and the baseline of its origin to ingestion."""
+
+        r.output_files.append(path)
+        self.ffuf_baselines[str(path)] = r.ffuf_baselines[str(path)] = baseline
+
+    def _build_ffuf_baseline(self, base_url: str, *, vhost_domain: str | None = None) -> BaselineProfile:
         """Probe several random nonexistent paths to build an error baseline.
+
+        With ``vhost_domain`` the random part is the virtual host instead of the
+        path. Probes go to the pinned address of an authorised origin and, like
+        ffuf, do not follow redirects. An out-of-scope URL is not contacted.
 
         The baseline is origin-specific: multiple random paths are used so a
         single anomalous error response cannot poison calibration. Failures to
@@ -624,32 +732,30 @@ class ReconPipeline:
         import random
         import string
 
+        parts = urlsplit(base_url)
+        origin = self.scope.origin(
+            parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80), parts.scheme or "http")
+        if origin is None:
+            return build_baseline([])
+
         fingerprints = []
         session_seed = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
         for index in range(6):
-            path = f"/reconx-null-{session_seed}-{index}-{random.randint(1000,9999)}"
-            url = base_url.rstrip("/") + path
+            token = f"reconx-null-{session_seed}-{index}-{random.randint(1000,9999)}"
+            path, host_header = f"/{token}", origin.host_header
+            if vhost_domain:
+                path, host_header = "/", f"{token}.{vhost_domain}{origin.host_header.removeprefix(origin.host)}"
             try:
-                req = urllib.request.Request(url, method="GET", headers={"User-Agent": "reconx-baseline/1.0"})
-                with urllib.request.urlopen(req, timeout=6) as resp:
-                    body = resp.read(4096)
-                    status = resp.status
-                    headers = {k.lower(): v for k, v in resp.headers.items()}
-            except urllib.error.HTTPError as exc:
-                try:
-                    body = exc.read(4096)
-                except Exception:
-                    body = b""
-                status = exc.code
-                headers = {k.lower(): v for k, v in exc.headers.items()}
-            except (OSError, urllib.error.URLError, ValueError):
+                resp = fetch(origin, path, host_header=host_header)
+            except (OSError, http.client.HTTPException, ValueError):
                 continue
 
             fp = build_fingerprint(
-                status_code=status,
-                url=url,
-                body=body,
-                headers=headers,
+                status_code=resp.status,
+                url=f"{origin.scheme}://{host_header}{path}",
+                redirect_location=resp.headers.get("location"),
+                body=resp.body,
+                headers=resp.headers,
             )
             fingerprints.append(fp)
 
@@ -727,21 +833,26 @@ class ReconPipeline:
         if self.c and HAS_RICH:
             g = Table.grid(padding=(0, 2))
             g.add_column(style="bold cyan"); g.add_column()
-            g.add_row("Target", self.target.value)
+            g.add_row("Target", escape(self.target.value))
             g.add_row("Type", self.target.kind)
             g.add_row("Mode", self.mode)
             self.c.print(Panel(g, title="[bold green]⚡ ReconX", border_style="green", padding=(1, 2)))
 
     def _header(self, tool: str, desc: str):
         if self.c and HAS_RICH:
-            self.c.print(f"\n  [bold white on blue] {tool} [/] [bold]{desc}[/]")
+            self.c.print(f"\n  [bold white on blue] {tool} [/] [bold]{escape(desc)}[/]")
         else:
             print(f"\n  [{tool}] {desc}")
 
-    def _done(self, run: RunResult, msg: str):
+    def _done(self, r: ReconResult, run: RunResult, msg: str):
+        if run.error:
+            r.failures.append(f"{run.tool}: {run.error}")
         dur = f" [dim][{run.duration:.1f}s][/]" if run.duration > 0 else ""
         if self.c and HAS_RICH:
             icon = "[bold green]✓[/]" if run.success else "[bold red]✗[/]"
-            self.c.print(f"  {icon} {msg}{dur}")
+            error = f" [red]{escape(run.error)}[/]" if run.error else ""
+            self._say(f"  {icon} {msg}{dur}{error}")
+            if run.timed_out:
+                self._say("    [dim]--tool-timeout SECONDS raises the limit[/]")
         else:
-            print(f"  {'OK' if run.success else 'FAIL'}: {msg}")
+            print(f"  {'OK' if run.success else 'FAIL'}: {msg}" + (f" ({run.error})" if run.error else ""))

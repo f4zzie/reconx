@@ -12,8 +12,10 @@ scans and converts them into Endpoint, Host and Finding assets.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from reconx.adapters.base import AdapterContext, AdapterInput, BaseAdapter
 from reconx.adapters.utils import iter_csv_rows, load_json_file, pick_first, safe_int
@@ -138,8 +140,7 @@ class FfufAdapter(BaseAdapter):
         Runtime and imported records use identical rules.
         """
         status = safe_int(pick_first(record, ["status", "status_code"])) or 0
-        url = pick_first(record, ["url", "input"]) or ""
-        url = str(url)
+        url = self._logical_url(record) or ""
         length = safe_int(pick_first(record, ["length"]))
         words = safe_int(pick_first(record, ["words"]))
         lines = safe_int(pick_first(record, ["lines"]))
@@ -176,6 +177,32 @@ class FfufAdapter(BaseAdapter):
         result = classifier.classify(fingerprint)
         return result.classification, result, fingerprint
 
+    @staticmethod
+    def _logical_url(record: dict[str, Any]) -> str | None:
+        """URL of the virtual host that answered.
+
+        ffuf's ``url`` holds the address it connected to and ``host`` holds the
+        Host header. Without combining them, every virtual host on one address
+        would collapse into the same endpoint. The port is always the one that
+        was connected to. The unmodified record stays on the evidence.
+        """
+
+        url = pick_first(record, ["url", "input"])
+        if not isinstance(url, str):
+            return None
+        host = record.get("host")
+        if not isinstance(host, str) or not host or "://" not in url:
+            return url
+        name = re.sub(r":\d+$", "", host.strip())
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            return url  # includes IPv6 literals, where both fields agree anyway
+        try:
+            parts = urlsplit(url)
+            port = f":{parts.port}" if parts.port else ""
+        except ValueError:
+            return url
+        return urlunsplit((parts.scheme, f"{name}{port}", parts.path, parts.query, ""))
+
     # ── Emission ────────────────────────────────────────────────────
 
     async def _emit_record(
@@ -188,7 +215,7 @@ class FfufAdapter(BaseAdapter):
     ) -> int:
         classification, classification_result, fingerprint = self._classify_record(record, baseline)
 
-        url_value = pick_first(record, ["url", "input"])
+        url_value = self._logical_url(record)
         if not isinstance(url_value, str) or not url_value.strip():
             return 0
         url = normalize_url(url_value)

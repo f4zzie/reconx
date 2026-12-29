@@ -19,14 +19,22 @@ class SslscanRunner(BaseRunner):
         safe = re.sub(r"[^a-zA-Z0-9._\-]", "_", target)
         return self.workspace / f"sslscan_{safe}.xml"
 
-    def build_command(self, target: str, **kwargs: Any) -> list[str]:
-        out = str(self.output_file(target))
+    def output_path_for(self, target: str, **kwargs: Any) -> Path:
+        path = self.output_file(target)
         port = kwargs.get("port", 443)
-        host_port = f"{target}:{port}" if port != 443 else target
+        return path if port == 443 else path.with_name(f"{path.stem}_{port}.xml")
+
+    def build_command(self, target: str, **kwargs: Any) -> list[str]:
+        out = str(self.output_path_for(target, **kwargs))
+        port = kwargs.get("port", 443)
+        address = kwargs.get("address") or target
+        host_port = f"{address}:{port}" if port != 443 else address
+        sni = kwargs.get("sni")
 
         return [
             self.binary,
-            "--xml", out,
+            f"--xml={out}",
             "--no-colour",
+            *([f"--sni-name={sni}"] if sni else []),
             host_port,
         ]

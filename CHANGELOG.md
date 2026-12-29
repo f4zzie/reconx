@@ -4,6 +4,16 @@
 
 ### Changed
 
+- **Scope is default-deny**: Discovered names (PTR, certificates, redirects,
+  subfinder, vhost fuzzing) are no longer scanned automatically. Authorise them
+  with `--scope`. No tool is asked to follow redirects to another
+  host any more.
+- **Exit codes**: `reconx scan` returns 1 when the port scan fails, 2 for an
+  invalid target and 130 after Ctrl-C. It used to return 0.
+- **Tool timeouts are enforced**: They were ignored while a tool kept running.
+  Use `--tool-timeout` for slow targets.
+- **Nmap without root**: OS detection is skipped with a note instead of making
+  the scan fail.
 - **Project positioning**: ReconX is now described as a modular reconnaissance and
   enumeration companion for authorized CTF, Hack The Box, TryHackMe and
   penetration-testing lab environments, not an enterprise attack-surface
@@ -41,6 +51,12 @@
 
 ### Fixed
 
+- Live FFUF results and their baselines now reach the asset graph, with one file
+  per port and virtual host.
+- Timeouts and cancellation stop the whole process group of a tool.
+- Tool output with markup, control characters or invalid UTF-8 cannot abort a
+  scan. Stale or invalid output files are not reported as success.
+- enum4linux output is saved in live scans.
 - **FFUF output-file path mismatch**: `output_file()` now matches
   `build_command()` so directory-enumeration results are no longer silently
   dropped.

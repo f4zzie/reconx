@@ -16,6 +16,7 @@ from typing import Any, Sequence
 
 from reconx.cli.commands import print_summary, run_ingest_command
 from reconx.config.settings import load_settings
+from reconx.core.scope import ScopeEntry, parse_scope_entry
 from reconx.utils.logging import configure_logging
 
 try:
@@ -34,6 +35,21 @@ BANNER = r"""
  / _, _/  __/ /__/ /_/ / / / /  |
 /_/ |_|\___/\___/\____/_/ /_/_/|_|
 """
+
+
+def _scope_entry(value: str) -> ScopeEntry:
+    """argparse adapter that keeps the reason a scope entry was refused."""
+
+    try:
+        return parse_scope_entry(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _positive_seconds(value: str) -> int:
+    if not value.isdecimal() or int(value) == 0:
+        raise argparse.ArgumentTypeError(f"expected a positive whole number of seconds, got {value!r}")
+    return int(value)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -69,6 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--output-dir", default=None, help="Custom output directory")
     scan.add_argument("--no-ffuf", action="store_true", help="Skip directory enumeration")
     scan.add_argument("--wordlist", default=None, help="Custom wordlist for ffuf")
+
+    scan.add_argument("--scope", action="append", type=_scope_entry, default=None, metavar="ENTRY",
+                       help="Authorise one more destination: HOST, HOST=IP, IP or CIDR. Repeatable. "
+                            "Exact match, no wildcards. Discovered names are never scanned without it")
+
+    scan.add_argument("--tool-timeout", type=_positive_seconds, default=None, metavar="SECONDS",
+                       help="Time limit for each tool run, instead of the built-in limits (nmap: 900)")
 
     # ── Passive ingest mode (legacy) ──────────────────────────────────────
     ingest = subparsers.add_parser("ingest", help="Ingest existing scan output files")
@@ -136,17 +159,22 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         workspace = Path(args.output_dir)
     else:
         workspace = Path.home() / ".reconx" / "scans" / f"{target.safe_name}_{timestamp}"
-    workspace.mkdir(parents=True, exist_ok=True)
 
-    # Run recon pipeline
-    pipeline = ReconPipeline(
-        target=target,
-        workspace=workspace,
-        mode=args.mode,
-        console=console,
-        no_ffuf=args.no_ffuf,
-        wordlist=args.wordlist,
-    )
+    # Run recon pipeline (creates the workspace once the target is accepted)
+    try:
+        pipeline = ReconPipeline(
+            target=target,
+            workspace=workspace,
+            mode=args.mode,
+            console=console,
+            no_ffuf=args.no_ffuf,
+            wordlist=args.wordlist,
+            scope=args.scope,
+            tool_timeout=args.tool_timeout,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
     recon_result = pipeline.run()
 
     # Feed output files into analysis pipeline silently
@@ -161,6 +189,8 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         settings.ui.enabled = False
 
         extra_context_metadata: dict[str, Any] = {}
+        if recon_result.host_names:
+            extra_context_metadata["host_names"] = recon_result.host_names
         if recon_result.ffuf_baselines:
             extra_context_metadata["ffuf_baselines"] = {
                 path: baseline.to_dict()
@@ -191,7 +221,23 @@ def _run_active_scan(args: argparse.Namespace, settings) -> int:
         finally:
             orchestrator.close()
 
-    return 0
+    return _scan_exit_code(recon_result, console)
+
+
+def _scan_exit_code(result: Any, console: Any) -> int:
+    """Summarise failures; 130 after Ctrl-C, 1 without a usable port scan."""
+
+    if result.failures:
+        lines = [f"    - {failure}" for failure in result.failures]
+        if console and HAS_RICH:
+            console.print(f"\n  [yellow]{len(lines)} tool run(s) did not complete:[/]")
+            console.print("\n".join(lines), markup=False)
+        else:
+            print(f"\n  {len(lines)} tool run(s) did not complete:")
+            print("\n".join(lines))
+    if result.cancelled is True:
+        return 130
+    return 0 if result.port_scan_ok else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

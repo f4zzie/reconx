@@ -53,6 +53,10 @@ class HttpxRunner(BaseRunner):
 
     def build_command(self, target: str, **kwargs: Any) -> list[str]:
         out = str(self.output_file(target))
+        # -allow is enforced when httpx dials, after its own DNS lookup, so a
+        # changed record cannot take the probe to an unauthorised address.
+        allow = kwargs.get("allow") or []
+        allow_args = ["-allow", ",".join(allow)] if allow else []
         return [
             self.binary,
             "-json",
@@ -61,10 +65,11 @@ class HttpxRunner(BaseRunner):
             "-tech-detect",
             "-status-code",
             "-content-length",
-            "-follow-redirects",
+            "-follow-host-redirects",
             "-silent",
             "-timeout", "10",
             "-retries", "2",
+            *allow_args,
         ]
 
     def get_stdin_urls(self, target: str, ports: list[int]) -> str:

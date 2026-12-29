@@ -39,7 +39,7 @@ class NmapAdapter(BaseAdapter):
             if status_node is not None and status_node.attrib.get("state", "").lower() == "down":
                 continue
 
-            host_asset = self._parse_host(host_node, path)
+            host_asset = self._parse_host(host_node, path, context.metadata.get("host_names"))
             if host_asset is None:
                 continue
             await self.emit(context, host_asset)
@@ -151,8 +151,14 @@ class NmapAdapter(BaseAdapter):
         logger.debug("NmapAdapter emitted %s assets from %s", emitted, path)
         return emitted
 
-    def _parse_host(self, host_node: ET.Element, path: Path) -> Host | None:
-        """Parse one nmap <host> node into a Host asset."""
+    def _parse_host(
+        self, host_node: ET.Element, path: Path, known_names: dict[str, list[str]] | None = None
+    ) -> Host | None:
+        """Parse one nmap <host> node into a Host asset.
+
+        ``known_names`` maps addresses to names ReconX already holds. Live scans
+        run nmap without DNS, so the XML itself carries no host names.
+        """
 
         addresses = host_node.findall("address")
         ip_value: str | None = None
@@ -172,6 +178,7 @@ class NmapAdapter(BaseAdapter):
             for node in host_node.findall("./hostnames/hostname")
             if node.attrib.get("name")
         ]
+        hostnames += [name for name in (known_names or {}).get(ip_value or "", []) if name not in hostnames]
         primary_hostname = hostnames[0] if hostnames else None
         identity = ip_value or primary_hostname
         if not identity:

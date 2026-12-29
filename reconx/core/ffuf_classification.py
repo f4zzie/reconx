@@ -379,6 +379,13 @@ class ResponseClassifier:
                 return ClassificationResult(
                     Classification.INCONCLUSIVE, 0.52, reasons, fingerprint
                 )
+            # Unknown paths redirect here, and so does this one. Redirect bodies
+            # are all alike, so size cannot tell /x -> /login from /admin -> /admin/.
+            if strength == "weak" and fingerprint.is_redirect and any(300 <= s < 400 for s in self.baseline.statuses):
+                reasons.append("Baseline also redirects and only the size matches (inconclusive)")
+                return ClassificationResult(
+                    Classification.INCONCLUSIVE, 0.50, reasons, fingerprint
+                )
             # Non-200 matching the baseline is still error-shaped.
             reasons.append("Error-shaped response matching the baseline")
             return ClassificationResult(

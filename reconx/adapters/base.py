@@ -15,6 +15,8 @@ from reconx.core.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
 
+RUN_LOOKUP_KEYS = frozenset({"ffuf_baselines", "host_names"})
+
 
 @dataclass(slots=True)
 class AdapterContext:
@@ -33,12 +35,15 @@ class AdapterContext:
     async def emit_asset(self, asset: BaseAsset, *, source: str) -> None:
         """Emit one asset event with source metadata."""
 
+        # Run-wide lookup tables are for adapters; copying them into every
+        # event would store them once per asset in the event log.
+        event_metadata = {k: v for k, v in self.metadata.items() if k not in RUN_LOOKUP_KEYS}
         await self.event_bus.emit_asset(
             asset,
             metadata={
                 "run_id": self.run_id,
                 "source": source,
-                **self.metadata,
+                **event_metadata,
             },
         )
 
