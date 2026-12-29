@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,7 @@ def test_cancelling_the_scheduler_stops_running_tasks() -> None:
             events.append("stopped")
 
     async def interrupt() -> None:
+        before = asyncio.all_tasks()
         tasks = [ScheduledTask(name=str(n), module="m", run=work) for n in range(6)]
         run = asyncio.create_task(Scheduler(worker_count=3, rate_limit_per_sec=0).run(tasks))
         while len(events) < 3:
@@ -64,7 +66,7 @@ def test_cancelling_the_scheduler_stops_running_tasks() -> None:
         done, _ = await asyncio.wait([run], timeout=5)
         assert done and run.cancelled()
         assert events == ["started"] * 3 + ["stopped"] * 3
-        assert asyncio.all_tasks() == {asyncio.current_task()}
+        assert asyncio.all_tasks() == before
 
     loop = asyncio.new_event_loop()
     try:
@@ -80,11 +82,17 @@ def test_interrupted_ingestion_keeps_all_evidence(tmp_path: Path, monkeypatch: p
     ingest(tmp_path, scan)
 
     async def interrupt(_self: Orchestrator) -> None:
-        raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)  # as Ctrl-C does; asyncio turns it into a cancellation
+        await asyncio.sleep(30)
 
     monkeypatch.setattr(Orchestrator, "_finalize_correlation", interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        ingest(tmp_path, probe)
+    # Shells start background jobs with SIGINT ignored.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            ingest(tmp_path, probe)
+    finally:
+        signal.signal(signal.SIGINT, previous)
     storage = Storage(str(tmp_path / "t.db"))
     [service] = storage.load_assets(asset_type="service")
     storage.close()
