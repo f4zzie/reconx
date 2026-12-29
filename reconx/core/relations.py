@@ -12,12 +12,30 @@ from reconx.utils.normalization import clamp_confidence
 
 ALLOWED_RELATIONS: set[str] = {
     "resolves_to",   # domain host -> ip host
-    "exposes",       # host -> port / endpoint
+    "exposes",       # host -> open port of it / endpoint under its name
     "runs",          # port -> service
     "vulnerable_to", # asset -> finding
-    "contains",      # endpoint -> endpoint or host -> endpoint
+    "contains",      # service -> endpoint it answered for, under any host name
     "observed_on",   # finding -> asset
 }
+
+
+# Asset types a relation may join, by the prefix of their IDs.
+_WEB_OR_PORT = {"port", "endpoint"}
+_SURFACE = {"host", "port", "service", "endpoint"}
+_JOINS: dict[str, tuple[set[str], set[str]]] = {
+    "resolves_to": ({"host"}, {"host"}),
+    "exposes": ({"host"}, _WEB_OR_PORT),
+    "runs": ({"port"}, {"service"}),
+    "vulnerable_to": (_SURFACE, {"finding"}),
+    "contains": ({"service", "endpoint", "host"}, {"endpoint"}),
+    "observed_on": ({"finding"}, _SURFACE),
+}
+
+
+def _asset_type(asset_id: str) -> str | None:
+    prefix = asset_id.split("_", 1)[0]
+    return prefix if "_" in asset_id and prefix in _SURFACE | {"finding"} else None
 
 
 @dataclass(slots=True)
@@ -42,7 +60,16 @@ class Relation:
                 f"Expected one of {sorted(ALLOWED_RELATIONS)}"
             )
         self.relation_type = relation
+        for asset_id, allowed in zip((self.source_id, self.target_id), _JOINS[relation], strict=True):
+            kind = _asset_type(asset_id)
+            if kind and kind not in allowed:
+                raise ValueError(f"'{relation}' cannot join {self.source_id} and {self.target_id}")
+        if self.source_id == self.target_id:
+            raise ValueError(f"'{relation}' cannot join {self.source_id} with itself")
+        self.evidence = EvidenceBag(list(self.evidence.items))
         self.confidence = clamp_confidence(self.confidence)
+        if self.evidence.source_count() > 1:
+            self.confidence = max(self.confidence, self.evidence.combined_confidence())
         self.id = deterministic_id("rel", self.source_id, self.relation_type, self.target_id)
 
     def merge_from(self, incoming: "Relation") -> bool:
@@ -65,8 +92,8 @@ class Relation:
         inserted = self.evidence.extend(incoming.evidence.items)
         if inserted:
             changed = True
-            source_bonus = min(0.15, 0.03 * max(0, self.evidence.source_count() - 1))
-            self.confidence = clamp_confidence(max(self.confidence, self.confidence + source_bonus))
+            if self.evidence.source_count() > 1:
+                self.confidence = max(self.confidence, self.evidence.combined_confidence())
 
         if incoming.metadata:
             merged = dict(self.metadata)

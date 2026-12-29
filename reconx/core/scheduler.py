@@ -217,7 +217,14 @@ class Scheduler:
             for idx in range(self.worker_count)
         ]
 
-        await queue.join()
+        try:
+            await queue.join()
+        except asyncio.CancelledError:
+            # Ctrl-C: nothing may still be writing when the caller cleans up.
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
 
         for task in tasks:
             state = self._states[task.id]
@@ -294,6 +301,9 @@ class Scheduler:
                 except asyncio.TimeoutError:
                     last_error = f"Timeout after {timeout:.1f}s"
                 except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise  # the worker itself; going on would wait for work forever
                     last_error = "Cancelled"
                     self._cancel_event.set()
                     break

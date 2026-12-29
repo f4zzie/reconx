@@ -64,6 +64,32 @@ class DedupEngine:
             changed = current.merge_from(relation)
             return current, MergeResult(item_id=current.id, is_new=False, changed=changed)
 
+    def replace_asset(self, asset: BaseAsset) -> None:
+        """Store an asset in place of the one with the same identity, without merging."""
+
+        with self._lock:
+            self._assets_by_identity[(asset.asset_type, asset.canonical_key)] = asset
+            self._assets_by_id[asset.id] = asset
+
+    def replace_relation(self, relation: Relation) -> None:
+        """Store a relation in place of the one with the same identity."""
+
+        with self._lock:
+            self._relations_by_id[relation.id] = relation
+
+    def remove(self, asset_ids: set[str], relation_ids: set[str]) -> None:
+        """Forget assets with all their relations, and single relations."""
+
+        with self._lock:
+            for asset_id in asset_ids:
+                asset = self._assets_by_id.pop(asset_id, None)
+                if asset is not None:
+                    self._assets_by_identity.pop((asset.asset_type, asset.canonical_key), None)
+            self._relations_by_id = {
+                key: relation for key, relation in self._relations_by_id.items()
+                if key not in relation_ids and not asset_ids & {relation.source_id, relation.target_id}
+            }
+
     def get_asset(self, asset_id: str) -> BaseAsset | None:
         """Fetch an asset by ID."""
 

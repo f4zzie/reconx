@@ -67,10 +67,14 @@ def is_ip(value: str) -> bool:
 
 
 def normalize_ip(value: str) -> str:
-    """Normalize an IPv4/IPv6 string and raise ValueError on invalid input."""
+    """Normalize an IPv4/IPv6 string and raise ValueError on invalid input.
+
+    An IPv4 address written as IPv6 (``::ffff:10.0.0.1``) is the IPv4 address.
+    """
 
     ip_obj = ipaddress.ip_address(value.strip())
-    return ip_obj.compressed
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    return (mapped or ip_obj).compressed
 
 
 def normalize_hostname(value: str) -> str:
@@ -89,7 +93,10 @@ def normalize_hostname(value: str) -> str:
     for label in cleaned.split("."):
         if not label:
             continue
-        labels.append(label.encode("idna").decode("ascii"))
+        try:
+            labels.append(label.encode("idna").decode("ascii"))
+        except UnicodeError:
+            labels.append(label)  # not a valid DNS label, but still what the tool reported
     return ".".join(labels)
 
 
@@ -143,71 +150,81 @@ def normalize_path(path: str | None) -> str:
     return cleaned
 
 
-def normalize_url(url: str, default_scheme: str = "http") -> str:
-    """Normalize a URL into a deterministic canonical representation."""
+def split_host_port(netloc: str) -> tuple[str, int | None]:
+    """Split a URL authority into the bare host and the port, if one is given.
+
+    Knows IPv6 literals with and without brackets. Raises ValueError for a port
+    that is not one: guessing would name a different service.
+    """
+
+    host, port = netloc.rsplit("@", 1)[-1], ""
+    if host.startswith("["):
+        host, _, rest = host[1:].partition("]")
+        if rest and not rest.startswith(":"):
+            raise ValueError(f"invalid address in URL: {netloc!r}")
+        port = rest[1:]
+        host = host.replace("%25", "%", 1)
+    elif ":" in host and not is_ip(host):
+        host, _, port = host.rpartition(":")
+    if not port:
+        return host, None
+    if not (port.isascii() and port.isdigit()) or not 0 < int(port) < 65536:
+        raise ValueError(f"invalid port in URL: {netloc!r}")
+    return host, int(port)
+
+
+def format_host(host: str) -> str:
+    """Write a bare host the way a URL needs it: IPv6 addresses in brackets."""
+
+    return f"[{host.replace('%', '%25', 1)}]" if ":" in host else host
+
+
+def format_url(scheme: str, host: str, port: int | None, path: str = "", query: str = "") -> str:
+    """Build a URL, leaving out the default port of the scheme."""
+
+    suffix = "" if port is None or port == DEFAULT_PORTS.get(scheme) else f":{port}"
+    return urlunsplit((scheme, f"{format_host(host)}{suffix}", path, query, ""))
+
+
+def _split_url(url: str, default_scheme: str = "http") -> tuple[str, str, int | None, str, str]:
+    """Scheme, canonical host, port, path and query of a URL."""
 
     candidate = url.strip()
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", candidate):
         candidate = f"{default_scheme}://{candidate}"
-
     split = urlsplit(candidate)
     scheme = split.scheme.lower() or default_scheme
+    host, port = split_host_port(split.netloc)
+    return scheme, canonical_host(host).value, port or DEFAULT_PORTS.get(scheme), split.path, split.query
 
-    netloc = split.netloc
-    if "@" in netloc:
-        netloc = netloc.split("@", 1)[1]
 
-    if ":" in netloc and not netloc.startswith("["):
-        host_part, port_part = netloc.rsplit(":", 1)
-        host = canonical_host(host_part).value
-        try:
-            port = int(port_part)
-        except ValueError:
-            port = None
-    else:
-        host = canonical_host(netloc).value
-        port = None
+def normalize_url(url: str, default_scheme: str = "http") -> str:
+    """Normalize a URL into a deterministic canonical representation."""
 
-    default_port = DEFAULT_PORTS.get(scheme)
-    include_port = port is not None and port != default_port
-    canonical_netloc = f"{host}:{port}" if include_port else host
-
-    path = normalize_path(split.path)
-    query_pairs = sorted(parse_qsl(split.query, keep_blank_values=True))
-    query = urlencode(query_pairs, doseq=True)
-
-    return urlunsplit((scheme, canonical_netloc, path, query, ""))
+    scheme, host, port, path, query = _split_url(url, default_scheme)
+    pairs = sorted(parse_qsl(query, keep_blank_values=True))
+    return format_url(scheme, host, port, normalize_path(path), urlencode(pairs, doseq=True))
 
 
 def extract_host_from_url(url: str) -> Optional[str]:
-    """Extract normalized hostname from URL; returns None for invalid values."""
+    """Extract the bare normalized host from a URL; None for invalid values."""
 
     try:
-        normalized = normalize_url(url)
-    except Exception:
+        return _split_url(url)[1] or None
+    except ValueError:
         return None
-    split = urlsplit(normalized)
-    netloc = split.netloc
-    if ":" in netloc and not netloc.startswith("["):
-        netloc = netloc.rsplit(":", 1)[0]
-    return canonical_host(netloc).value if netloc else None
 
 
 def extract_port_from_url(url: str) -> int | None:
-    """Extract normalized port from URL where possible."""
+    """Extract the port of a URL, or the default port of its scheme."""
 
-    normalized = normalize_url(url)
-    split = urlsplit(normalized)
-    if split.port is not None:
-        return split.port
-    return DEFAULT_PORTS.get(split.scheme)
+    return _split_url(url)[2]
 
 
 def extract_scheme_from_url(url: str) -> str:
     """Extract normalized scheme from URL."""
 
-    normalized = normalize_url(url)
-    return urlsplit(normalized).scheme
+    return _split_url(url)[0]
 
 
 def normalize_tech_list(values: Iterable[str] | None) -> list[str]:

@@ -9,9 +9,15 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from reconx.core.assets import BaseAsset, Finding, asset_from_dict
+from reconx.core.reconcile import upgrade
 from reconx.core.relations import Relation
 from reconx.core.evidence import utc_now_iso
 from reconx.utils.hashing import deterministic_id
+
+
+# Raised when the identity of stored assets changes. 1: services by port,
+# endpoints by URL.
+IDENTITY_VERSION = 1
 
 
 @dataclass(slots=True)
@@ -277,6 +283,16 @@ class Storage:
         )
         self._conn.commit()
 
+    def delete(self, asset_ids: Iterable[str], relation_ids: Iterable[str]) -> None:
+        """Delete assets with all their relations, and single relations."""
+
+        with self._conn:
+            for asset_id in asset_ids:
+                self._conn.execute("DELETE FROM relations WHERE source_id = ? OR target_id = ?", (asset_id, asset_id))
+                self._conn.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+            for relation_id in relation_ids:
+                self._conn.execute("DELETE FROM relations WHERE id = ?", (relation_id,))
+
     def persist_event(
         self,
         event_id: str,
@@ -304,6 +320,58 @@ class Storage:
             ),
         )
         self._conn.commit()
+
+    def get_asset(self, asset_id: str) -> BaseAsset | None:
+        """Load one asset."""
+
+        row = self._conn.execute("SELECT payload_json FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        return asset_from_dict(json.loads(row["payload_json"])) if row else None
+
+    def get_relation(self, relation_id: str) -> Relation | None:
+        """Load one relation."""
+
+        row = self._conn.execute("SELECT payload_json FROM relations WHERE id = ?", (relation_id,)).fetchone()
+        return Relation.from_dict(json.loads(row["payload_json"])) if row else None
+
+    def upgrade_identities(self) -> Path | None:
+        """Convert the assets of a database written by an older version, once.
+
+        Returns the copy made of the old database, if there was one to convert.
+        """
+
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] >= IDENTITY_VERSION:
+            return None
+        backup: Path | None = None
+        if self._conn.execute("SELECT 1 FROM assets LIMIT 1").fetchone():
+            assets, relations = upgrade(self.load_assets(), self.load_relations())
+            backup = self._db_path.with_name(f"{self._db_path.name}.before-upgrade")
+            number = 1
+            while backup.exists():
+                number += 1
+                backup = self._db_path.with_name(f"{self._db_path.name}.before-upgrade-{number}")
+            self._conn.execute("VACUUM INTO ?", (str(backup),))
+            with self._conn:
+                runs = {
+                    row["id"]: row["run_id"]
+                    for table in ("assets", "relations")
+                    for row in self._conn.execute(f"SELECT id, run_id FROM {table}")
+                }
+                self._conn.execute("DELETE FROM assets")
+                self._conn.execute("DELETE FROM relations")
+                # Not the upsert methods: each commits, and this must not stop halfway.
+                self._conn.executemany(
+                    "INSERT INTO assets (id, asset_type, canonical_key, first_seen, last_seen, confidence,"
+                    " payload_json, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(a.id, a.asset_type, a.canonical_key, a.first_seen, a.last_seen, a.confidence,
+                      json.dumps(a.to_dict()), runs.get(a.id)) for a in assets])
+                self._conn.executemany(
+                    "INSERT INTO relations (id, source_id, relation_type, target_id, confidence, first_seen,"
+                    " last_seen, payload_json, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(r.id, r.source_id, r.relation_type, r.target_id, r.confidence, r.first_seen, r.last_seen,
+                      json.dumps(r.to_dict()), runs.get(r.id)) for r in relations])
+        self._conn.execute(f"PRAGMA user_version = {IDENTITY_VERSION}")
+        self._conn.commit()
+        return backup
 
     def load_assets(self, *, asset_type: str | None = None) -> list[BaseAsset]:
         """Load all assets, optionally filtered by asset type."""

@@ -40,28 +40,16 @@ def _make_pipeline(tmp_path: Path, no_ffuf: bool = False, wordlist: str | None =
 
 
 class TestPipelineBuildBaseline:
-    @patch("reconx.recon.pipeline.urllib.request.urlopen")
-    def test_build_baseline_returns_profile(self, mock_urlopen, tmp_path: Path):
+    def test_build_baseline_returns_profile(self, lab, tmp_path: Path):
         body = b"<html><title>404 Not Found</title><body>Sorry, not found.</body></html>"
-
-        class _Resp:
-            status = 200
-            headers: dict = {"Content-Type": "text/html"}  # noqa: RUF012
-
-            def read(self, n=None):
-                return body
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        mock_urlopen.return_value = _Resp()
+        server = lab()
+        server.default = (200, body, None)
         pipeline = _make_pipeline(tmp_path)
-        baseline = pipeline._build_ffuf_baseline("http://127.0.0.1:8080")
+        baseline = pipeline._build_ffuf_baseline(f"http://127.0.0.1:{server.port}")
         assert isinstance(baseline, BaselineProfile)
         assert baseline.sample_count == 6  # six random nonexistent paths
+        assert len({path for _, path in server.hits}) == 6
+        assert baseline.titles == {"404 Not Found"} and baseline.median_length == len(body)
 
     def test_build_baseline_tolerates_connection_errors(self, tmp_path: Path):
         pipeline = _make_pipeline(tmp_path)

@@ -21,6 +21,7 @@ class WhatwebRunner(BaseRunner):
 
     def build_command(self, target: str, **kwargs: Any) -> list[str]:
         out = str(self.output_file(target))
+        host_header = kwargs.get("host_header")
         aggression = kwargs.get("aggression", 3)  # 1=stealthy, 3=aggressive
 
         return [
@@ -29,6 +30,8 @@ class WhatwebRunner(BaseRunner):
             f"--aggression={aggression}",
             "--color=never",
             "--no-errors",
+            "--follow-redirect=same-site",
+            *([f"--header=Host:{host_header}"] if host_header else []),
             target,
         ]
 

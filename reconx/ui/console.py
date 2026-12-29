@@ -12,9 +12,10 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
-from reconx.core.assets import Finding
+from reconx.core.assets import CONFIRMED, FINDING_STATUS_LABELS, POTENTIAL_EXPOSURE, UNVERIFIED_INTELLIGENCE, Finding
 from reconx.core.event_bus import Event, EventBus
 from reconx.core.scheduler import TaskStatusEvent
+from reconx.utils.terminal import clean, escape
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,12 @@ SEVERITY_COLORS: dict[str, str] = {
     "medium": "yellow",
     "low": "cyan",
     "info": "dim white",
+}
+
+FINDING_STATUS_COLORS: dict[str, str] = {
+    CONFIRMED: "bold red",
+    POTENTIAL_EXPOSURE: "yellow",
+    UNVERIFIED_INTELLIGENCE: "cyan",
 }
 
 TIER_SYMBOLS: dict[str, str] = {
@@ -232,18 +239,20 @@ class ConsoleRenderer:
             content = Table.grid(padding=(0, 1))
             content.add_column(style="bold", min_width=10)
             content.add_column()
-            content.add_row("Title", finding.title)
+            status = FINDING_STATUS_LABELS[finding.status]
+            content.add_row("Title", escape(clean(finding.title)))
+            content.add_row("Status", f"[{FINDING_STATUS_COLORS.get(finding.status, 'dim')}]{status}[/]")
             content.add_row("Target", finding.target_asset_id)
             content.add_row("Confidence", f"{finding.confidence:.2f}")
             content.add_row("Tier", f"{tier_sym} {finding.tier}")
             if finding.cve_ids:
                 content.add_row("CVEs", ", ".join(finding.cve_ids))
             if finding.reasoning:
-                content.add_row("Reason", finding.reasoning[:120])
+                content.add_row("Reason", escape(clean(finding.reasoning)))
 
             panel = Panel(
                 content,
-                title=f"[{color}]⚠ {sev}[/] Finding",
+                title=f"[{color}]{sev}[/] {status}",
                 border_style=color,
                 padding=(0, 1),
             )
@@ -252,46 +261,34 @@ class ConsoleRenderer:
             self._write(
                 " | ".join([
                     f"FINDING {finding.severity.upper()}",
+                    f"status={finding.status}",
                     f"tier={finding.tier}",
-                    finding.title,
+                    clean(finding.title),
                     f"target={finding.target_asset_id}",
                     f"conf={finding.confidence:.2f}",
                 ])
             )
 
-    def print_findings_summary(self, findings: list[Finding]) -> None:
-        """Print a tabular findings summary (called after run completes)."""
-        if not findings:
-            return
+    def print_findings_summary(self, findings: list[tuple[Finding, str]]) -> None:
+        """Print findings with the name of their target (called after a run)."""
 
-        if self._console and HAS_RICH:
-            table = Table(
-                title="Findings Summary",
-                show_lines=True,
-                header_style="bold cyan",
-                border_style="dim",
-            )
-            table.add_column("Severity", style="bold", width=10)
-            table.add_column("Tier", width=10)
-            table.add_column("Title", min_width=30)
-            table.add_column("CVEs", width=20)
-            table.add_column("Conf", width=6, justify="right")
-
-            for f in findings:
-                color = SEVERITY_COLORS.get(f.severity, "white")
-                tier_sym = TIER_SYMBOLS.get(f.tier, "?")
-                table.add_row(
-                    f"[{color}]{f.severity.upper()}[/]",
-                    f"{tier_sym} {f.tier}",
-                    f.title[:60],
-                    ", ".join(f.cve_ids[:2]) if f.cve_ids else "-",
-                    f"{f.confidence:.2f}",
+        for finding, target in findings:
+            label = FINDING_STATUS_LABELS[finding.status]
+            head = f"{finding.severity.upper()} {finding.confidence:.2f}"
+            title, where = clean(finding.title), clean(target)
+            reason = clean(finding.reasoning or "")
+            if self._console and HAS_RICH:
+                status_color = FINDING_STATUS_COLORS.get(finding.status, "dim")
+                self._console.print(
+                    f"    [{status_color}]{label}[/] [{SEVERITY_COLORS.get(finding.severity, 'white')}]{head}[/] "
+                    f"{escape(title)} [dim]on {escape(where)}[/]"
                 )
-            self._console.print(table)
-        else:
-            self._write("--- Findings Summary ---")
-            for f in findings:
-                self._write(f"  {f.severity.upper()} | {f.tier} | {f.title}")
+                if reason:
+                    self._console.print(f"      [dim]{escape(reason)}[/]")
+            else:
+                self._write(f"    {label} {head} {title} on {where}")
+                if reason:
+                    self._write(f"      {reason}")
 
     def _write(self, text: str) -> None:
         """Write a plain text line to stdout."""

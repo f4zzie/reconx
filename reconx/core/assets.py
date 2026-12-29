@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Iterable, Type, Union
 from urllib.parse import urlsplit
 
 from reconx.core.evidence import Evidence, EvidenceBag, utc_now_iso
+from reconx.core.service_identity import PROBED, UNIDENTIFIED
 from reconx.utils.hashing import deterministic_id, stable_json
 from reconx.utils.normalization import (
     CanonicalHost,
@@ -38,6 +39,21 @@ FINDING_TIER_ORDER: dict[str, int] = {
 }
 
 
+# What a finding claims, from the weakest to the strongest statement.
+OBSERVATION = "observation"
+UNVERIFIED_INTELLIGENCE = "unverified_intelligence"
+POTENTIAL_EXPOSURE = "potential_exposure"
+CONFIRMED = "confirmed"
+
+FINDING_STATUS_LABELS: dict[str, str] = {
+    OBSERVATION: "Observation",
+    UNVERIFIED_INTELLIGENCE: "Unverified intelligence",
+    POTENTIAL_EXPOSURE: "Potential exposure",
+    CONFIRMED: "Confirmed",
+}
+FINDING_STATUS_ORDER: dict[str, int] = {status: rank for rank, status in enumerate(FINDING_STATUS_LABELS)}
+
+
 def normalize_tier(value: str | None) -> str:
     """Normalize finding output tier into a known finite set."""
 
@@ -59,23 +75,43 @@ def stronger_tier(first: str | None, second: str | None) -> str:
     return second_norm
 
 
-def _merge_metadata(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Merge metadata while preferring existing non-empty values.
+EMPTY_VALUES: tuple[Any, ...] = (None, "", [], {})
+# What an ffuf classification of an endpoint rests on, besides the "ffuf_" keys.
+_FFUF_KEYS = frozenset({"length", "words", "lines", "redirect_location", "final_url", "input_fuzz"})
 
-    This strategy protects higher quality values collected from earlier modules
-    while still allowing sparse fields to be filled by later evidence.
+
+def is_ffuf_key(key: str) -> bool:
+    """Whether endpoint metadata under this key belongs to the ffuf classification."""
+
+    return key.startswith("ffuf_") or key in _FFUF_KEYS
+
+
+def _merge_metadata(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge metadata, filling empty values.
+
+    Of two different values the smaller one is kept. Which one hardly matters,
+    since the evidence has both, but it must not depend on which tool's file
+    happened to be read first.
     """
 
     merged = dict(current)
     for key, value in incoming.items():
-        if key not in merged or merged[key] in (None, "", [], {}):
+        if key not in merged or merged[key] in EMPTY_VALUES:
             merged[key] = value
-            continue
-        if isinstance(merged[key], dict) and isinstance(value, dict):
-            nested = dict(merged[key])
-            nested.update(value)
-            merged[key] = nested
+        elif isinstance(merged[key], dict) and isinstance(value, dict):
+            merged[key] = _merge_metadata(merged[key], value)
+        elif value not in EMPTY_VALUES:
+            merged[key] = min(merged[key], value, key=stable_json)
     return merged
+
+
+def _status_of(evidence: Evidence) -> int | None:
+    """The HTTP status in a scanner record."""
+
+    if not isinstance(evidence.raw, dict):
+        return None
+    text = str(evidence.raw.get("status_code") or evidence.raw.get("status") or "")
+    return int(text) if text.isdigit() and int(text) else None
 
 
 @dataclass(kw_only=True)
@@ -97,6 +133,8 @@ class BaseAsset:
         self.confidence = clamp_confidence(self.confidence)
         self.tags = {tag.strip().lower() for tag in self.tags if tag and tag.strip()}
         self.metadata = dict(self.metadata)
+        # Adapters give one bag to several objects; each must grow on its own.
+        self.evidence = EvidenceBag(list(self.evidence.items))
         self.canonical_key = self.compute_canonical_key()
         self.id = deterministic_id(self.ASSET_TYPE, self.canonical_key)
         self._recompute_confidence()
@@ -177,25 +215,9 @@ class BaseAsset:
         return changed
 
     def _recompute_confidence(self) -> None:
-        """Update confidence using evidence corroboration logic.
+        """Raise the confidence to what the independent sources support together."""
 
-        We model confidence as the complement of independent failure across
-        evidence items. A small source-diversity bonus rewards corroboration
-        from independent tools without making confidence explode to 1.0 too fast.
-        """
-
-        if not self.evidence.items:
-            self.confidence = clamp_confidence(self.confidence)
-            return
-
-        complement = 1.0
-        for item in self.evidence.items:
-            contribution = clamp_confidence(item.confidence) * 0.9
-            complement *= 1.0 - contribution
-
-        source_bonus = min(0.20, 0.04 * max(0, self.evidence.source_count() - 1))
-        merged_confidence = 1.0 - complement + source_bonus
-        self.confidence = clamp_confidence(max(self.confidence, merged_confidence))
+        self.confidence = clamp_confidence(max(self.confidence, self.evidence.combined_confidence()))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize as JSON-safe dict for storage/export."""
@@ -221,7 +243,13 @@ class BaseAsset:
 
 @dataclass(kw_only=True)
 class Host(BaseAsset):
-    """A resolved host represented by canonical IP or hostname."""
+    """An IP address or a host name.
+
+    These stay separate assets: a name may move to another address, and an
+    address may serve many names. ``resolves_to`` relations connect them.
+    ``hostname`` and ``aliases`` of an address are names some tool gave for it,
+    which can be mere reverse DNS and prove no connection.
+    """
 
     value: str
     kind: str = "domain"
@@ -252,8 +280,9 @@ class Host(BaseAsset):
         if incoming.ip and not self.ip:
             self.ip = incoming.ip
             changed = True
-        if incoming.hostname and not self.hostname:
-            self.hostname = incoming.hostname
+        names = [name for name in (self.hostname, incoming.hostname) if name]
+        if names and min(names) != self.hostname:
+            self.hostname = min(names)  # the same choice in any order; all names are in aliases
             changed = True
 
         merged_aliases = set(self.aliases).union(incoming.aliases)
@@ -313,7 +342,13 @@ class Port(BaseAsset):
 
 @dataclass(kw_only=True)
 class Service(BaseAsset):
-    """A service fingerprint running on a host/port."""
+    """The service on one port of a host.
+
+    Its identity is the port; what runs there is what tools say about it, and
+    they may disagree. ``observations`` keeps each statement with its source.
+    The other fields are the best supported one, chosen the same way in
+    whatever order the statements arrive.
+    """
 
     host_id: str
     name: str
@@ -323,6 +358,9 @@ class Service(BaseAsset):
     version: str | None = None
     banner: str | None = None
     cpe: list[str] = field(default_factory=list)
+    basis: str = PROBED
+    tls: bool | None = None
+    observations: list[dict[str, Any]] = field(default_factory=list)
 
     ASSET_TYPE: ClassVar[str] = "service"
 
@@ -334,34 +372,58 @@ class Service(BaseAsset):
         self.banner = self.banner.strip() if self.banner else None
         self.cpe = sorted({item.strip().lower() for item in self.cpe if item})
         super().__post_init__()
+        if not self.observations:
+            self.observations = [{
+                "source": ", ".join(sorted(self.evidence.by_source())) or None,
+                "name": self.name, "basis": self.basis, "tls": self.tls, "product": self.product,
+                "version": self.version, "banner": self.banner, "cpe": self.cpe, "confidence": self.confidence,
+            }]
+        self._settle()
 
     def canonical_parts(self) -> tuple[str, ...]:
-        port_key = self.port_id or "no-port"
-        return (self.host_id, port_key, self.protocol, self.name)
+        if self.port_id:  # stands for host, protocol and number
+            return (self.host_id, self.port_id)
+        return (self.host_id, "no-port", self.protocol, self.name)
+
+    def _settle(self) -> None:
+        """Choose the fields from the observations."""
+
+        seen = sorted(self.observations, key=lambda o: (-o["confidence"], stable_json(o)))
+        self.observations = seen
+
+        def certainty(observation: dict[str, Any]) -> int:
+            if observation["name"] in UNIDENTIFIED:
+                return 0
+            return 2 if observation["basis"] == PROBED else 1
+
+        best = max(seen, key=certainty)  # the first, most confident one of equals
+        self.name, self.basis = best["name"], best["basis"]
+        tls = {o["tls"] for o in seen}
+        self.tls = True if True in tls else False if False in tls else None
+        if self.tls and self.name in ("http", "http-alt", "https-alt"):
+            self.name = "https"
+
+        named = next((o for o in seen if o["product"]), None) or next((o for o in seen if o["version"]), seen[0])
+        self.product, self.version = named["product"], named["version"]
+        same = [o for o in seen if (o["product"] or "").lower() == (self.product or "").lower()]
+        self.version = self.version or next((o["version"] for o in same if o["version"]), None)
+        self.banner = named["banner"] or next((o["banner"] for o in seen if o["banner"]), None)
+        self.cpe = sorted({cpe for o in seen for cpe in o["cpe"]})
 
     def merge_from(self, incoming: BaseAsset) -> bool:
         changed = super().merge_from(incoming)
         assert isinstance(incoming, Service)
 
-        if incoming.port_id and not self.port_id:
-            self.port_id = incoming.port_id
-            changed = True
-        if incoming.product and not self.product:
-            self.product = incoming.product
-            changed = True
-        if incoming.version and not self.version:
-            self.version = incoming.version
-            changed = True
-        if incoming.banner and not self.banner:
-            self.banner = incoming.banner
-            changed = True
-
-        merged_cpe = set(self.cpe).union(incoming.cpe)
-        if merged_cpe != set(self.cpe):
-            self.cpe = sorted(merged_cpe)
-            changed = True
-
-        return changed
+        # A tool that says the same thing about several URLs says it once.
+        merged: dict[str, dict[str, Any]] = {}
+        for observation in [*self.observations, *incoming.observations]:
+            key = stable_json({k: v for k, v in observation.items() if k != "confidence"})
+            if key not in merged or observation["confidence"] > merged[key]["confidence"]:
+                merged[key] = observation
+        before = self._type_payload()
+        self.observations = list(merged.values())
+        self._settle()
+        return changed or self._type_payload() != before
 
     def _type_payload(self) -> dict[str, Any]:
         return {
@@ -373,12 +435,20 @@ class Service(BaseAsset):
             "version": self.version,
             "banner": self.banner,
             "cpe": self.cpe,
+            "basis": self.basis,
+            "tls": self.tls,
+            "observations": self.observations,
         }
 
 
 @dataclass(kw_only=True)
 class Endpoint(BaseAsset):
-    """HTTP/API endpoint discovered from probe results."""
+    """A URL on one (virtual) host.
+
+    Scheme, host name, port, path and query are its identity. Which service
+    answered is not: it is learned later or not at all, and one name can be
+    served by several. ``contains`` relations hold every service.
+    """
 
     host_id: str
     url: str
@@ -397,39 +467,42 @@ class Endpoint(BaseAsset):
         split = urlsplit(normalized_url)
 
         self.url = normalized_url
-        self.scheme = self.scheme or extract_scheme_from_url(normalized_url)
-        self.port = self.port if self.port is not None else extract_port_from_url(normalized_url)
+        self.scheme = extract_scheme_from_url(normalized_url)
+        self.port = extract_port_from_url(normalized_url) or self.port
         self.path = normalize_path(self.path if self.path is not None else split.path)
         self.title = self.title.strip() if self.title else None
         self.technologies = normalize_tech_list(self.technologies)
         super().__post_init__()
 
     def canonical_parts(self) -> tuple[str, ...]:
-        service_key = self.service_id or "no-service"
-        return (self.host_id, service_key, self.url)
+        return (self.host_id, self.url)
+
+    def _classification(self) -> tuple[float, str]:
+        """How well the ffuf classification in the metadata is supported."""
+
+        own = {key: value for key, value in self.metadata.items() if is_ffuf_key(key)}
+        return float(self.metadata.get("ffuf_confidence") or 0.0), stable_json(own)
 
     def merge_from(self, incoming: BaseAsset) -> bool:
-        changed = super().merge_from(incoming)
         assert isinstance(incoming, Endpoint)
+        before = self._type_payload()
+        # The label, its reasons and the sizes it rests on belong together.
+        best = max((self, incoming), key=lambda endpoint: endpoint._classification())
+        whole = {k: v for k, v in best.metadata.items() if is_ffuf_key(k)}
+        own_metadata = dict(self.metadata)
+        status = self.status_code
+        changed = super().merge_from(incoming)
+        self.metadata.update(whole)
+        changed = changed or self.metadata != own_metadata
 
-        if incoming.service_id and not self.service_id:
-            self.service_id = incoming.service_id
-            changed = True
-        if incoming.scheme and not self.scheme:
-            self.scheme = incoming.scheme
-            changed = True
-        if incoming.port and not self.port:
-            self.port = incoming.port
-            changed = True
-        if incoming.path and (not self.path or len(incoming.path) > len(self.path)):
-            self.path = incoming.path
-            changed = True
-        if incoming.status_code is not None and self.status_code is None:
-            self.status_code = incoming.status_code
-            changed = True
-        if incoming.title and not self.title:
-            self.title = incoming.title
-            changed = True
+        for name in ("service_id", "title"):
+            values = [value for value in (getattr(self, name), getattr(incoming, name)) if value]
+            if values:
+                setattr(self, name, min(values))
+        # The response of the most reliable observation; all stay in the evidence.
+        seen = [(-item.confidence, code) for item in self.evidence.items if (code := _status_of(item)) is not None]
+        self.status_code = min(seen)[1] if seen else status if status is not None else incoming.status_code
+        changed = changed or self._type_payload() != before
 
         merged_tech = set(self.technologies).union(incoming.technologies)
         if merged_tech != set(self.technologies):
@@ -466,6 +539,8 @@ class Finding(BaseAsset):
     external_id: str | None = None
     tier: str = "raw"
     reasoning: str | None = None
+    # Findings that do not say what they claim are unverified.
+    status: str = UNVERIFIED_INTELLIGENCE
 
     ASSET_TYPE: ClassVar[str] = "finding"
 
@@ -478,7 +553,17 @@ class Finding(BaseAsset):
         self.references = sorted({item.strip() for item in self.references if item and item.strip()})
         self.tier = normalize_tier(self.tier)
         self.reasoning = self.reasoning.strip() if self.reasoning else None
+        self.status = self._supported_status(self.status)
         super().__post_init__()
+
+    def _supported_status(self, status: str) -> str:
+        """The claimed status, unless it needs evidence that is not there."""
+
+        if status not in FINDING_STATUS_ORDER:
+            return UNVERIFIED_INTELLIGENCE
+        if status == CONFIRMED and not any(item.is_direct for item in self.evidence.items):
+            return UNVERIFIED_INTELLIGENCE if self.cve_ids else POTENTIAL_EXPOSURE
+        return status
 
     def canonical_parts(self) -> tuple[str, ...]:
         external = self.external_id or "no-external"
@@ -514,6 +599,14 @@ class Finding(BaseAsset):
             self.references = sorted(merged_refs)
             changed = True
 
+        # The evidence is merged already, so a confirmation brings its proof along.
+        status = max(self.status, incoming.status, key=lambda s: FINDING_STATUS_ORDER.get(s, 0))
+        status = self._supported_status(status)
+        if status != self.status:
+            self.status = status
+            self.reasoning = incoming.reasoning or self.reasoning
+            changed = True
+
         next_tier = stronger_tier(self.tier, incoming.tier)
         if next_tier != self.tier:
             self.tier = next_tier
@@ -532,6 +625,7 @@ class Finding(BaseAsset):
             "references": self.references,
             "external_id": self.external_id,
             "tier": self.tier,
+            "status": self.status,
             "reasoning": self.reasoning,
         }
 
@@ -592,6 +686,9 @@ def asset_from_dict(data: dict[str, Any]) -> BaseAsset:
             version=data.get("version"),
             banner=data.get("banner"),
             cpe=list(data.get("cpe", [])),
+            basis=str(data.get("basis", PROBED)),
+            tls=data.get("tls"),
+            observations=list(data.get("observations", [])),
             **common,
         )
     elif cls is Endpoint:
@@ -619,6 +716,7 @@ def asset_from_dict(data: dict[str, Any]) -> BaseAsset:
             external_id=data.get("external_id"),
             tier=str(data.get("tier", "raw")),
             reasoning=data.get("reasoning"),
+            status=str(data.get("status", UNVERIFIED_INTELLIGENCE)),
             **common,
         )
     else:

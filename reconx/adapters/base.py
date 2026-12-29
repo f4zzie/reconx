@@ -9,11 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from reconx.core.assets import BaseAsset
+from reconx.core.assets import BaseAsset, Host, Port, Service
 from reconx.core.event_bus import EventBus
+from reconx.core.evidence import Evidence, EvidenceBag
+from reconx.core.relations import Relation
 
 
 logger = logging.getLogger(__name__)
+
+RUN_LOOKUP_KEYS = frozenset({"ffuf_baselines", "ffuf_bodies", "host_names", "request_origins"})
 
 
 @dataclass(slots=True)
@@ -33,12 +37,15 @@ class AdapterContext:
     async def emit_asset(self, asset: BaseAsset, *, source: str) -> None:
         """Emit one asset event with source metadata."""
 
+        # Run-wide lookup tables are for adapters; copying them into every
+        # event would store them once per asset in the event log.
+        event_metadata = {k: v for k, v in self.metadata.items() if k not in RUN_LOOKUP_KEYS}
         await self.event_bus.emit_asset(
             asset,
             metadata={
                 "run_id": self.run_id,
                 "source": source,
-                **self.metadata,
+                **event_metadata,
             },
         )
 
@@ -123,6 +130,57 @@ class BaseAdapter(ABC):
 
         source = self.name if not source_suffix else f"{self.name}.{source_suffix}"
         await context.emit_asset(asset, source=source)
+
+    async def emit_relation(self, context: AdapterContext, relation: Relation) -> None:
+        """Emit a relation; both of its assets must be emitted as well."""
+
+        await context.event_bus.emit(
+            "relation.created", relation, metadata={"run_id": context.run_id, "source": self.name})
+
+    async def emit_resolution(self, context: AdapterContext, name: str, address: str, evidence: Evidence) -> None:
+        """Record that a name resolves to an address.
+
+        Only for forward evidence: a lookup of the name, or the operator saying
+        so. Reverse DNS, certificates and redirects do not show where a name
+        points, and similar names or banners show nothing at all.
+        """
+
+        source, target = (
+            Host(value=value, confidence=evidence.confidence, evidence=EvidenceBag([evidence]))
+            for value in (name, address)
+        )
+        if source.kind != "domain" or target.kind != "ip":
+            return
+        await self.emit(context, source)
+        await self.emit(context, target)
+        await self.emit_relation(context, Relation(
+            source_id=source.id, relation_type="resolves_to", target_id=target.id,
+            confidence=evidence.confidence, evidence=EvidenceBag([evidence]),
+        ))
+
+    async def emit_web_service(
+        self, context: AdapterContext, host: Host, port: int, *, tls: bool, evidence: Evidence,
+        product: str | None = None, source_file: str | None = None,
+    ) -> Service:
+        """Record that ``host`` answered HTTP on a TCP port, and return the service.
+
+        The port decides the identity, so this joins what nmap says about it.
+        """
+
+        bag = EvidenceBag([evidence])
+        port_asset = Port(
+            host_id=host.id, number=port, protocol="tcp", state="open",
+            confidence=evidence.confidence, evidence=bag, metadata={"source_file": source_file})
+        service = Service(
+            host_id=host.id, port_id=port_asset.id, name="https" if tls else "http", protocol="tcp", tls=tls,
+            product=product, confidence=0.58, evidence=bag, metadata={"source_file": source_file})
+        await self.emit(context, port_asset)
+        await self.emit(context, service)
+        for source_id, kind, target_id in ((host.id, "exposes", port_asset.id), (port_asset.id, "runs", service.id)):
+            await self.emit_relation(context, Relation(
+                source_id=source_id, relation_type=kind, target_id=target_id,
+                confidence=evidence.confidence, evidence=bag))
+        return service
 
     @abstractmethod
     async def run(self, item: AdapterInput, context: AdapterContext) -> int:

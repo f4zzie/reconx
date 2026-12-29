@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 from reconx.config.settings import Settings
+from reconx.core.assets import FINDING_STATUS_LABELS
 from reconx.core.orchestrator import Orchestrator, RunSummary
 
 
@@ -27,6 +29,13 @@ def run_ingest_command(args: Any, settings: Settings) -> RunSummary:
     finally:
         orchestrator.close()
     return summary
+
+
+def print_warnings(summary: RunSummary) -> None:
+    """Print problems that make the results incomplete to stderr."""
+
+    for warning in summary.warnings:
+        sys.stderr.write(f"WARNING: {warning}\n")
 
 
 def print_summary(summary: RunSummary, *, as_json: bool = True) -> None:
@@ -50,6 +59,7 @@ def print_summary(summary: RunSummary, *, as_json: bool = True) -> None:
     )
     print(f"Assets: {summary.asset_counts}")
     print(f"Relations: {summary.relation_count}")
-    print(f"Findings by tier: {summary.finding_counts_by_tier}")
+    counts = [f"{FINDING_STATUS_LABELS[key]}: {n}" for key, n in summary.finding_counts_by_status.items()]
+    print(f"Findings by status: {', '.join(counts)}\nFindings by tier: {summary.finding_counts_by_tier}")
     if summary.output_path:
         print(f"Export: {summary.output_path}")

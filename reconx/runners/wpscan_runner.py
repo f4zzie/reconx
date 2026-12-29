@@ -14,6 +14,7 @@ class WpscanRunner(BaseRunner):
 
     name = "wpscan"
     binary = "wpscan"
+    success_codes = frozenset({0, 5})  # 5: finished, vulnerabilities found
 
     def output_file(self, target: str) -> Path:
         safe = re.sub(r"[^a-zA-Z0-9._\-]", "_", target)
@@ -28,6 +29,7 @@ class WpscanRunner(BaseRunner):
         return [
             self.binary,
             "--url", url,
+            *(["--vhost", kwargs["vhost"]] if kwargs.get("vhost") else []),
             "--format", "json",
             "--output", out,
             "--enumerate", "vp,vt,u1-20,m",  # Plugins, themes, users, media

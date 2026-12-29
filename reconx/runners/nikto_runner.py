@@ -23,11 +23,13 @@ class NiktoRunner(BaseRunner):
         out = str(self.output_file(target))
         port = kwargs.get("port", 80)
         scheme = "https" if port in (443, 8443) else "http"
-        host_url = f"{scheme}://{target}:{port}"
+        host_url = kwargs.get("url") or f"{scheme}://{target}:{port}"
+        vhost = kwargs.get("vhost")
 
         return [
             self.binary,
             "-h", host_url,
+            *(["-vhost", vhost] if vhost else []),
             "-o", out,
             "-nointeractive",
             "-maxtime", "120s",

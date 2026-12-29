@@ -65,6 +65,16 @@ class Evidence:
             "fingerprint": self.fingerprint,
         }
 
+    @property
+    def is_direct(self) -> bool:
+        """Whether this item observed the flaw itself, not just a sign of it.
+
+        A check that does so sets ``metadata={"verification": "direct"}``. None of
+        the current adapters has such a check, so none may set it.
+        """
+
+        return self.metadata.get("verification") == "direct"
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Evidence":
         """Deserialize an Evidence object from plain data."""
@@ -137,6 +147,35 @@ class EvidenceBag:
         """Construct an EvidenceBag from serialized evidence entries."""
 
         return cls([Evidence.from_dict(value) for value in values])
+
+    def provenance(self) -> list[dict[str, Any]]:
+        """Short references to these items, for evidence that is derived from them.
+
+        The full records stay on the asset that holds this bag; the fingerprint
+        finds them there.
+        """
+
+        return [
+            {"source": item.source, "fingerprint": item.fingerprint, "confidence": item.confidence, "note": item.note}
+            for item in sorted(self.items, key=lambda v: v.fingerprint)
+        ]
+
+    def combined_confidence(self) -> float:
+        """Confidence from all sources together, 0 without evidence.
+
+        Only the strongest item of a source counts: a tool that repeats itself,
+        in one run or by scanning again, does not corroborate itself. No number
+        of agreeing tools makes something certain, hence the limit.
+        """
+
+        strongest: dict[str, float] = {}
+        for item in self.items:
+            strongest[item.source] = max(strongest.get(item.source, 0.0), item.confidence)
+        doubt = 1.0
+        for source in sorted(strongest):
+            doubt *= 1.0 - 0.9 * strongest[source]
+        bonus = min(0.20, 0.04 * max(0, len(strongest) - 1))
+        return round(min(0.99, 1.0 - doubt + bonus), 6)
 
     def source_count(self) -> int:
         """Return number of unique evidence sources represented."""

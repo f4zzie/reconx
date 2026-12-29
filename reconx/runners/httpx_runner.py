@@ -13,9 +13,9 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from reconx.core.service_identity import COMMON_TLS_PORTS
 from reconx.runners.base import BaseRunner
-
-_SSL_PORTS = {443, 8443, 993, 995, 465}
+from reconx.utils.normalization import format_url
 
 
 def _find_httpx_binary() -> str | None:
@@ -53,6 +53,10 @@ class HttpxRunner(BaseRunner):
 
     def build_command(self, target: str, **kwargs: Any) -> list[str]:
         out = str(self.output_file(target))
+        # -allow is enforced when httpx dials, after its own DNS lookup, so a
+        # changed record cannot take the probe to an unauthorised address.
+        allow = kwargs.get("allow") or []
+        allow_args = ["-allow", ",".join(allow)] if allow else []
         return [
             self.binary,
             "-json",
@@ -61,19 +65,19 @@ class HttpxRunner(BaseRunner):
             "-tech-detect",
             "-status-code",
             "-content-length",
-            "-follow-redirects",
+            "-follow-host-redirects",
             "-silent",
             "-timeout", "10",
             "-retries", "2",
+            *allow_args,
         ]
 
-    def get_stdin_urls(self, target: str, ports: list[int]) -> str:
+    def get_stdin_urls(self, target: str, ports: list[int], schemes: dict[int, str] | None = None) -> str:
+        """URLs to probe; ``schemes`` holds what is known, else the port number decides."""
+
         urls = []
         web_ports = ports if ports else [80, 443, 8080, 8443]
         for port in web_ports:
-            scheme = "https" if port in _SSL_PORTS else "http"
-            if port in (80, 443):
-                urls.append(f"{scheme}://{target}")
-            else:
-                urls.append(f"{scheme}://{target}:{port}")
+            scheme = (schemes or {}).get(port, "https" if port in COMMON_TLS_PORTS else "http")
+            urls.append(format_url(scheme, target, port))
         return "\n".join(dict.fromkeys(urls)) + "\n"
